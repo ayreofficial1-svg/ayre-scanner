@@ -37,15 +37,15 @@ Every signal also has a publication state, separate from "active"/"enabled":
   "published"   : true | false   # false = Draft (admin only)
   "published_at": ISO timestamp  # set by set_published()
   "published_by": username       # set by set_published()
+  "revised_at"  : ISO timestamp  # last public recommendation edit, if any
 
   • New signals are created as Drafts (published=False).
   • LEGACY records that have no "published" field count as Published, so
     every signal that was live before this phase stays live.
   • The consumer app feed shows a signal only when it is Published AND
     visible by the existing rules (enabled + start_at/end_at window).
-  • Only set_published() changes the publication fields. add_signal() and
-    update_signal() silently drop any client-supplied value for them, so a
-    normal save can never publish anything.
+  • Only set_published() changes the publication state. A public content
+    edit may set revised_at. Clients cannot write these fields directly.
 
 Storage is a single JSON file (same pattern as scanner/watchlist.py). Fine
 for a single admin-curated list; swap for a real DB later without changing
@@ -95,9 +95,12 @@ def is_visible(entry: dict, now: datetime.datetime | None = None) -> bool:
     return _is_visible(entry, now)
 
 
-# Fields only set_published() may change. Anything a client sends for them
-# through add_signal()/update_signal() is dropped.
-_PUBLICATION_FIELDS = ("published", "published_at", "published_by", "unpublished_at")
+# Publication state and revision timestamps are server-managed. Ignore any
+# values supplied by clients through add_signal()/update_signal().
+_PUBLICATION_FIELDS = ("published", "published_at", "published_by", "unpublished_at", "revised_at")
+_RECOMMENDATION_LEVELS = (
+    "entry_price", "entry_low", "entry_high", "exit_price", "exit_low", "exit_high", "stop_loss",
+)
 
 
 # Entry-reached publication (Phase 6). Only set_entry_reached() writes these;
@@ -260,7 +263,14 @@ def update_signal(signal_id: str, **fields) -> dict | None:
                 updated["symbol"] = str(fields["symbol"]).strip().upper()
             if "enabled" in fields:
                 updated["active"] = bool(fields["enabled"])
-            signals[idx] = _normalize_signal(updated)
+            updated = _normalize_signal(updated)
+            # A draft edit or administrative save is not a public revision.
+            if _is_published(signal) and (
+                any(signal.get(k) != updated.get(k) for k in ("symbol", "name", "rationale"))
+                or any(_level_changed(signal.get(k), updated.get(k)) for k in _RECOMMENDATION_LEVELS)
+            ):
+                updated["revised_at"] = updated["updated_at"]
+            signals[idx] = updated
             save_signals(signals)
             return signals[idx]
     return None
@@ -303,6 +313,8 @@ def set_published(signal_id: str, published: bool, by: str | None = None) -> dic
         updated = dict(signal)
         updated["published"] = bool(published)
         if published:
+            if not _is_published(signal):
+                updated.pop("revised_at", None)
             updated["published_at"] = _now_iso()
             updated["published_by"] = by or "unknown"
             updated.pop("unpublished_at", None)

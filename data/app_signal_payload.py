@@ -12,13 +12,18 @@ entry_reached_* facts are included only while the compliance hold is lifted
 (APP_ENTRY_REACHED_ENABLED).
 """
 
-# Analyst-typed content only.
+from datetime import datetime, timedelta, timezone
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+# Analyst-typed content and public timestamps only.
 _APP_SIGNAL_KEYS = (
     "id",
     "symbol",
     "name",
     "rationale",
     "date_added",
+    "revised_at",
     "entry_price",
     "entry_low",
     "entry_high",
@@ -39,6 +44,17 @@ _ENTRY_REACHED_KEYS = (
 def to_app_signal(signal: dict, entry_reached_enabled: bool = False) -> dict:
     """Return the app-visible copy of ``signal`` (never mutates the input)."""
     out = {key: signal[key] for key in _APP_SIGNAL_KEYS if key in signal}
+    # Keep date_added intact for existing clients. Only the publication day
+    # is public, not the full administrative timestamp.
+    published = signal.get("published_at")
+    if isinstance(published, str):
+        try:
+            timestamp = datetime.fromisoformat(published)
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.astimezone(_IST)
+            out["published_on"] = timestamp.date().isoformat()
+        except ValueError:
+            pass
     if entry_reached_enabled:
         for key in _ENTRY_REACHED_KEYS:
             if key in signal:

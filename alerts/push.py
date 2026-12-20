@@ -224,8 +224,8 @@ _ENTRY_REACHED = [
     ("Entry Update",        "reached its entry level."),
 ]
 
-_EXIT_PROFIT = ["Book Profit", "Exit Signal", "Time to Exit", "Sell Signal", "Take Profit"]
-_EXIT_LOSS   = ["Exit Signal", "Time to Exit", "Sell Signal"]   # "Book Profit" would be wrong
+_EXIT_PROFIT = ["Book Profit", "Exit recommendation", "Time to Exit", "Take Profit"]
+_EXIT_LOSS   = ["Exit recommendation", "Time to Exit"]
 
 _last_pick: dict[str, int] = {}
 _pick_lock = threading.Lock()
@@ -265,21 +265,24 @@ def potential_return_pct(entry_price, exit_price) -> float | None:
 
 
 def build_signal_text(stock: str, return_pct: float | None, *, revised: bool) -> tuple[str, str]:
-    heading = "Pick Updated" if revised else "Fresh Pick"
-    body = "Open Signals for details."
+    heading = "Revised recommendation" if revised else "New recommendation"
+    body = "Open Recommendations for details."
     if return_pct is not None:
-        body = f"Potential return: {return_pct:.2f}%."
+        direction = "↑ +" if return_pct > 0 else "↓ −" if return_pct < 0 else ""
+        body = f"Potential return: {direction}{abs(return_pct):.2f}%."
     return f"{heading}: {stock}", body
 
 
 def build_entry_reached_text(symbol: str) -> tuple[str, str]:
     """Informational wording only ("level reached"), never advice."""
     heading, line = _pick("entry_reached", _ENTRY_REACHED)
-    return f"{heading}: {symbol}", f"{symbol} {line} Open Signals for details."
+    return f"{heading}: {symbol}", f"{symbol} {line} Open Recommendations for details."
 
 
 def build_exit_text(stock: str, profit: float) -> tuple[str, str]:
     loss = profit < 0
-    heading = _pick("exit-loss" if loss else "exit", _EXIT_LOSS if loss else _EXIT_PROFIT)
-    label = "Loss" if loss else "Profit"
-    return f"{heading}: {stock}", f"{label} {format_rupees(abs(profit))}. Open Alerts for details."
+    heading = "Exit recommendation" if profit == 0 else _pick(
+        "exit-loss" if loss else "exit", _EXIT_LOSS if loss else _EXIT_PROFIT
+    )
+    label = "Loss ↓ −" if loss else "Profit ↑ +" if profit > 0 else "Flat "
+    return f"{heading}: {stock}", f"{label}{format_rupees(abs(profit))}. Open Alerts for details."
