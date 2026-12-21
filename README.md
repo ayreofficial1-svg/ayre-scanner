@@ -136,7 +136,7 @@ All signals are logged to `logs/signal_log.json` for 5-year SEBI record-keeping 
 - **Mobile app users** — Firebase Authentication (email/password). The app sends `Authorization: Bearer <Firebase ID token>`; the backend verifies it with the Firebase Admin SDK (`auth/app_auth.py`, shared credentials in `auth/firebase_app.py`, same `FIREBASE_SERVICE_ACCOUNT_*` variables as push).
   - App tokens may only call the read-only GETs listed in `_APP_READABLE_RULES` in `main.py` (plus `GET /api/app/me`). Everything else is admin-only by default (403 `forbidden`).
   - Error codes: 401 `app_auth_required` / `app_token_invalid` / `app_token_expired`; 403 `forbidden` / `email_not_verified`; 503 `auth_unavailable` (Firebase not configured — fails closed).
-  - `APP_REQUIRE_VERIFIED_EMAIL=true` (default off) requires a verified email for app endpoints.
+  - Verified email is required for recommendations and device registration by default. Learn, insights, reports and compliance remain available to signed-in users. See [mobile rollout](MOBILE_ROLLOUT.md) for stricter and compatibility settings.
   - **No anonymous access.** `AUTH_REQUIRED` is retired and ignored (delete it from Railway). Anonymous `/api/*` calls always get 401 `app_auth_required`.
   - `POST /api/devices/register` and `/unregister` need a valid app token (an admin cookie does not satisfy them). The Firebase `uid` is stored on the device record; an account cannot unregister another account's token.
   - Website login (`/api/auth/login`) is throttled: 10 failed attempts per IP per 15 min → 429 (in-memory, resets on restart).
@@ -144,11 +144,12 @@ All signals are logged to `logs/signal_log.json` for 5-year SEBI record-keeping 
 
 ## Persistent storage (optional Railway Volume)
 
-Only these small files can live on a Railway Volume: `app_signals.json`, `app_learn.json`, `app_insights.json`, `app_weekly_report.json`, `app_exits.json`, `app_devices.json`, `watchlist.json`, `alert_log.json`.
+The Railway Volume can hold `uploads/`, `nifty500_universe.json` and these small files, among others: `app_signals.json`, `app_learn.json`, `app_insights.json`, `app_weekly_report.json`, `app_exits.json`, `app_devices.json`, `watchlist.json`, `alert_log.json`.
 
 - Directory is taken from `PERSISTENT_DATA_DIR`, else Railway's automatic `RAILWAY_VOLUME_MOUNT_PATH`. With neither set, files stay at their old relative paths (unchanged behaviour). If the directory is not writable, the backend logs a warning and falls back to local disk.
 - First start on an empty volume: existing local copies of those files are copied in once (never overwriting what is already on the volume).
-- Everything else — `scan_results/`, `logs/`, `backtest_state.json`, caches, `.fyers_token`, `static/uploads/` — stays on the normal disk.
+- Uploaded images have their own migration procedure. Preserve existing images before replacing an old deployment. See [mobile rollout](MOBILE_ROLLOUT.md).
+- Scan results, logs and the Fyers token remain local.
 - Code: `config/persistence.py`; paths wired in `config/settings.py`.
 
 ## Live entry detection and the publication workflow

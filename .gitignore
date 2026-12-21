@@ -55,6 +55,7 @@ app_devices.json.tmp
 
 # Images uploaded through the website admin panel
 static/uploads/
+/instance/uploads/
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Local / debug output

@@ -40,37 +40,23 @@ use a fixed title and the potential return calculated from the saved prices.
 Credentials: see FIREBASE_SERVICE_ACCOUNT_* in config/settings.py.
 """
 
-import os
-import json
-import base64
 import datetime
 import math
 import random
 import re
 import threading
 
-from config.settings import (
-    FIREBASE_SERVICE_ACCOUNT_JSON,
-    FIREBASE_SERVICE_ACCOUNT_BASE64,
-    PUSH_ANDROID_CHANNEL_ID,
-)
+from config.settings import PUSH_ANDROID_CHANNEL_ID
 from data.app_devices import list_devices, remove_tokens
 from auth import firebase_app as _firebase_app
 
 try:
-    import firebase_admin
-    from firebase_admin import credentials as _fb_credentials
     from firebase_admin import messaging as _fb_messaging
     _SDK_AVAILABLE = True
 except ImportError:          # firebase-admin not installed → push disabled
     _SDK_AVAILABLE = False
 
-_APP_NAME = "ayre-push"
 _BATCH_SIZE = 500            # FCM's per-multicast ceiling
-
-_init_lock = threading.Lock()
-_app = None
-_init_failed = False
 
 # What the most recent send did, kept so GET /api/push/status can show it —
 # otherwise a push that FCM rejects (or that had nobody to go to) leaves no
@@ -97,25 +83,14 @@ def _record(title: str, data: dict | None, result: dict, errors: dict, note: str
 
 # ── Credentials / initialisation ─────────────────────────────────────────────
 
-def _credential_source() -> str | None:
-    """Which credential the environment provides, or None."""
-    return _firebase_app.credential_source()
-
-
 def _ensure_app():
-    """Shared Firebase app (auth/firebase_app.py). None if push is unavailable."""
-    global _app, _init_failed
-    if _app is not None:
-        return _app
-    _app = _firebase_app.get_app()
-    if _app is None:
-        _init_failed = True
-    return _app
+    """Auth and push use the same initialization and retry policy."""
+    return _firebase_app.get_app() if _SDK_AVAILABLE else None
 
 
 def is_configured() -> bool:
     """True when push can actually be attempted (SDK installed + credentials present)."""
-    return _SDK_AVAILABLE and _credential_source() is not None and not _init_failed
+    return _SDK_AVAILABLE and _firebase_app.is_configured()
 
 
 # ── Sending ──────────────────────────────────────────────────────────────────

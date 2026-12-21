@@ -15,8 +15,8 @@ If the chosen directory cannot be created or written to, we log a warning and
 fall back to the old relative paths, so a bad volume never takes the backend
 down.
 
-Only the files passed to `resolve()` are moved. Scan results, logs, caches,
-tokens and uploads are deliberately NOT routed through here.
+Files passed to `resolve()` use this directory. Other stores may use
+`data_dir()` directly for their own subdirectories.
 
 One-time safe first deploy: the first time a file is resolved on an empty
 volume, an existing legacy file on the normal disk is COPIED in (never moved,
@@ -25,10 +25,13 @@ never overwriting a file already on the volume).
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import wraps
 import json
 import os
 import shutil
 import tempfile
+from threading import RLock
 
 
 def _configured_dir() -> str:
@@ -86,13 +89,96 @@ def resolve(filename: str) -> str:
     return target
 
 
-def atomic_write_json(path: str, obj, indent: int = 2) -> None:
+def atomic_write_json(path: str, obj, indent: int | None = 2) -> None:
     """
-    Write JSON via a temp file + os.replace so a crash or restart mid-write
-    can never leave a truncated file (which the loaders would read as empty).
+    Publish a complete file in one replacement. Callers serialize mutations.
     The temp file sits beside the target so the replace stays on one filesystem.
     """
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=indent)
-    os.replace(tmp, path)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)),
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", delete=False,
+    )
+    try:
+        with tmp:
+            json.dump(obj, tmp, indent=indent)
+        os.replace(tmp.name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp.name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+class StoreReadError(RuntimeError):
+    """A broken store must not become an authoritative empty feed or a new save."""
+
+
+def read_record_map(path: str) -> dict:
+    """Read a symbol-to-record map. Only a missing file means first use."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            records = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise StoreReadError(path) from exc
+    if not isinstance(records, dict) or any(not isinstance(v, dict) for v in records.values()):
+        raise StoreReadError(path)
+    return records
+
+
+class ContentStore:
+    """One normalized, sorted snapshot per content file in the single app worker.
+
+    Each store has its own reentrant lock. A mutation holds it across the
+    complete load/edit/save sequence. Never hold it across network calls.
+    """
+
+    def __init__(self):
+        self._lock = RLock()
+        self._version = None
+        self._rows = []
+
+    def transaction(self, fn):
+        @wraps(fn)
+        def locked(*args, **kwargs):
+            with self._lock:
+                return fn(*args, **kwargs)
+        return locked
+
+    def load(self, path, normalize, order, *, reverse=False, visible=None) -> list[dict]:
+        with self._lock:
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                self._version = None
+                self._rows = []
+                return []
+            except OSError as exc:
+                raise StoreReadError(path) from exc
+
+            version = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            if version != self._version:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        raw = json.load(f)
+                    if not isinstance(raw, list) or any(not isinstance(row, dict) for row in raw):
+                        raise StoreReadError(path)
+                    self._rows = sorted(map(normalize, raw), key=order, reverse=reverse)
+                except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+                    raise StoreReadError(path) from exc
+                self._version = version
+            rows = self._rows
+
+        # Time windows can change even if the file hasn't. Filter on every
+        # request and keep the private snapshot isolated from mutable callers.
+        if visible is not None:
+            rows = [row for row in rows if visible(row)]
+        return deepcopy(rows)
+
+    def save(self, path: str, rows: list[dict]) -> None:
+        with self._lock:
+            atomic_write_json(path, rows)
+            self._version = None
+            self._rows = []

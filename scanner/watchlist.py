@@ -43,11 +43,9 @@ Alert log schema (JSON)
   isn't available to determine it.
 """
 
-import os
-import json
 import datetime
 from config.settings import WATCHLIST_FILE, ALERT_LOG_FILE, WATCHLIST_TTL_DAYS
-from config.persistence import atomic_write_json
+from config.persistence import atomic_write_json, read_record_map
 
 # Fixed UTC+5:30 offset — no pytz/zoneinfo dependency.
 # Mirrors main.py's _IST: ensures watchlist/alert-log dates and the
@@ -58,14 +56,12 @@ _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 # ── Watchlist I/O ─────────────────────────────────────────────────────────────
 
+# A live scan and a publishing sweep hold main._sweep_run_lock across their
+# complete load/evaluate/save cycle. Shadow sweeps read independent copies.
+# Abort a write cycle on a broken file so a failed read cannot clear the
+# watchlist or reset same-day alert deduplication.
 def load_watchlist() -> dict:
-    if os.path.exists(WATCHLIST_FILE):
-        try:
-            with open(WATCHLIST_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    return read_record_map(WATCHLIST_FILE)
 
 
 def save_watchlist(watchlist: dict) -> None:
@@ -121,22 +117,11 @@ def remove_from_watchlist(watchlist: dict, symbol: str) -> None:
 # ── Alert log I/O ─────────────────────────────────────────────────────────────
 
 def load_alert_log() -> dict:
-    if os.path.exists(ALERT_LOG_FILE):
-        try:
-            with open(ALERT_LOG_FILE, encoding="utf-8") as f:
-                log = json.load(f)
-            if isinstance(log, dict):
-                for entry in log.values():
-                    if (
-                        isinstance(entry, dict)
-                        and "close_price" not in entry
-                        and "buy_price" in entry
-                    ):
-                        entry["close_price"] = entry.pop("buy_price")
-                return log
-        except Exception:
-            pass
-    return {}
+    log = read_record_map(ALERT_LOG_FILE)
+    for entry in log.values():
+        if "close_price" not in entry and "buy_price" in entry:
+            entry["close_price"] = entry.pop("buy_price")
+    return log
 
 
 def save_alert_log(log: dict) -> None:

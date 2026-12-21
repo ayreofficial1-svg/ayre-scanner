@@ -1,10 +1,10 @@
 import datetime
-import json
-import os
 import uuid
 
 from config.settings import APP_INSIGHTS_FILE
-from config.persistence import atomic_write_json
+from config.persistence import ContentStore
+
+_store = ContentStore()
 
 
 def _now_iso() -> str:
@@ -61,25 +61,17 @@ def _sort_key(entry: dict) -> tuple[int, int, str]:
 
 
 def load_insights(visible_only: bool = False) -> list[dict]:
-    insights: list[dict] = []
-    if os.path.exists(APP_INSIGHTS_FILE):
-        try:
-            with open(APP_INSIGHTS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    insights = data
-        except Exception:
-            pass
-    items = [_normalize(i) for i in insights if isinstance(i, dict)]
-    if visible_only:
-        items = [i for i in items if _visible(i)]
-    return sorted(items, key=_sort_key)
+    return _store.load(
+        APP_INSIGHTS_FILE, _normalize, _sort_key,
+        visible=_visible if visible_only else None,
+    )
 
 
 def save_insights(insights: list[dict]) -> None:
-    atomic_write_json(APP_INSIGHTS_FILE, insights)
+    _store.save(APP_INSIGHTS_FILE, insights)
 
 
+@_store.transaction
 def add_insight(title: str, body: str, **fields) -> dict:
     now = _now_iso()
     entry = _normalize({
@@ -96,6 +88,7 @@ def add_insight(title: str, body: str, **fields) -> dict:
     return entry
 
 
+@_store.transaction
 def update_insight(insight_id: str, **fields) -> dict | None:
     insights = load_insights()
     for idx, insight in enumerate(insights):

@@ -31,12 +31,12 @@ in its UI. GET /api/learn and GET /api/learn/<id> only ever return
 published articles to the consumer app.
 """
 
-import os
-import json
 import uuid
 import datetime
 from config.settings import APP_LEARN_FILE
-from config.persistence import atomic_write_json
+from config.persistence import ContentStore
+
+_store = ContentStore()
 
 
 def _now_iso() -> str:
@@ -80,36 +80,26 @@ def load_articles(published_only: bool = False) -> list[dict]:
     Load all articles. Pass published_only=True to filter out drafts
     (this is what GET /api/learn and GET /api/learn/<id> use).
     """
-    articles: list[dict] = []
-    if os.path.exists(APP_LEARN_FILE):
-        try:
-            with open(APP_LEARN_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    articles = data
-        except Exception:
-            pass
-
-    normalized = [_normalize_article(a) for a in articles if isinstance(a, dict)]
-    if published_only:
-        normalized = [a for a in normalized if _is_visible(a)]
-    return sorted(normalized, key=_sort_key)
+    return _store.load(
+        APP_LEARN_FILE, _normalize_article, _sort_key,
+        visible=_is_visible if published_only else None,
+    )
 
 
 def get_article(article_id: str, published_only: bool = False) -> dict | None:
     """Look up a single article by id. Returns None if not found (or, when
     published_only=True, if it exists but is an unpublished draft)."""
-    for a in load_articles():
-        if a.get("id") == article_id:
-            a = _normalize_article(a)
-            if published_only and not _is_visible(a):
-                return None
-            return a
-    return None
+    matches = _store.load(
+        APP_LEARN_FILE, _normalize_article, _sort_key,
+        visible=lambda row: row.get("id") == article_id,
+    )
+    if not matches or (published_only and not _is_visible(matches[0])):
+        return None
+    return matches[0]
 
 
 def save_articles(articles: list[dict]) -> None:
-    atomic_write_json(APP_LEARN_FILE, articles)
+    _store.save(APP_LEARN_FILE, articles)
 
 
 def _normalize_article(entry: dict) -> dict:
@@ -132,6 +122,7 @@ def _normalize_article(entry: dict) -> dict:
     return normalized
 
 
+@_store.transaction
 def add_article(
     title: str,
     body: str,
@@ -157,6 +148,7 @@ def add_article(
     return entry
 
 
+@_store.transaction
 def update_article(
     article_id: str,
     title: str | None,

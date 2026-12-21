@@ -52,12 +52,16 @@ for a single admin-curated list; swap for a real DB later without changing
 the read/write API used by main.py.
 """
 
-import os
-import json
 import uuid
 import datetime
 from config.settings import APP_SIGNALS_FILE
-from config.persistence import atomic_write_json
+from config.persistence import ContentStore
+
+_store = ContentStore()
+
+
+class SignalChanged(RuntimeError):
+    """A recommendation changed between the route's checks and its commit."""
 
 
 def _now_iso() -> str:
@@ -186,28 +190,20 @@ def load_signals(active_only: bool = False, published_only: bool = False) -> lis
     unpublished signals. The consumer app feed (GET /api/signals) uses both;
     the admin website view uses neither.
     """
-    signals: list[dict] = []
-    if os.path.exists(APP_SIGNALS_FILE):
-        try:
-            with open(APP_SIGNALS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    signals = data
-        except Exception:
-            pass
+    now = datetime.datetime.now(datetime.timezone.utc)
 
-    normalized = [_normalize_signal(s) for s in signals if isinstance(s, dict)]
-    if active_only:
-        normalized = [s for s in normalized if _is_visible(s)]
-    if published_only:
-        normalized = [s for s in normalized if _is_published(s)]
-    return sorted(normalized, key=_sort_key)
+    def visible(row):
+        return ((not published_only or _is_published(row))
+                and (not active_only or _is_visible(row, now)))
+
+    return _store.load(APP_SIGNALS_FILE, _normalize_signal, _sort_key, visible=visible)
 
 
 def save_signals(signals: list[dict]) -> None:
-    atomic_write_json(APP_SIGNALS_FILE, signals)
+    _store.save(APP_SIGNALS_FILE, signals)
 
 
+@_store.transaction
 def add_signal(symbol: str, rationale: str, added_by: str, **fields) -> dict:
     """
     Append a new signal (newest-first) and persist it. Returns the entry.
@@ -244,6 +240,7 @@ def _level_changed(before, after) -> bool:
     return abs(a - b) > 1e-9
 
 
+@_store.transaction
 def update_signal(signal_id: str, **fields) -> dict | None:
     """Edit a signal. Never changes its publication state."""
     fields = _without_publication_fields(fields)
@@ -276,7 +273,8 @@ def update_signal(signal_id: str, **fields) -> dict | None:
     return None
 
 
-def delete_signal(signal_id: str) -> bool:
+@_store.transaction
+def delete_signal(signal_id: str, *, expected: dict | None = None) -> bool:
     """
     Deactivate a signal by id (sets active=False; does not remove the entry).
     Returns True if a matching, currently-active signal was found and
@@ -287,6 +285,8 @@ def delete_signal(signal_id: str) -> bool:
     found = False
     for s in signals:
         if s.get("id") == signal_id and s.get("active", True):
+            if expected is not None and s != expected:
+                raise SignalChanged(signal_id)
             s["active"] = False
             s["enabled"] = False
             s["updated_at"] = _now_iso()
@@ -298,7 +298,10 @@ def delete_signal(signal_id: str) -> bool:
     return True
 
 
-def set_published(signal_id: str, published: bool, by: str | None = None) -> dict | None:
+@_store.transaction
+def set_published(
+    signal_id: str, published: bool, by: str | None = None, *, expected: dict | None = None,
+) -> dict | None:
     """
     Publish (Draft -> visible in the app) or unpublish (back to Draft) a
     signal. Returns the updated signal, or None if the id does not exist.
@@ -310,6 +313,8 @@ def set_published(signal_id: str, published: bool, by: str | None = None) -> dic
     for idx, signal in enumerate(signals):
         if signal.get("id") != signal_id:
             continue
+        if expected is not None and signal != expected:
+            raise SignalChanged(signal_id)
         updated = dict(signal)
         updated["published"] = bool(published)
         if published:
@@ -329,7 +334,8 @@ def set_published(signal_id: str, published: bool, by: str | None = None) -> dic
     return None
 
 
-def set_notification_state(signal_id: str, kind: str) -> None:
+@_store.transaction
+def set_notification_state(signal_id: str, kind: str, *, sent: dict | None = None) -> None:
     """
     Record that a MANUAL notification went out for this signal.
 
@@ -349,22 +355,21 @@ def set_notification_state(signal_id: str, kind: str) -> None:
             updated["notified_at"] = now
         else:
             updated["update_notified_at"] = now
+        # An edit may have arrived during delivery. Keep that edit, but
+        # record the prices the administrator actually announced.
+        levels = sent if sent is not None else signal
         updated["notified_levels"] = {
-            "symbol": updated.get("symbol"),
-            "entry_price": updated.get("entry_price"),
-            "entry_low": updated.get("entry_low"),
-            "entry_high": updated.get("entry_high"),
-            "exit_price": updated.get("exit_price"),
-            "exit_low": updated.get("exit_low"),
-            "exit_high": updated.get("exit_high"),
-            "stop_loss": updated.get("stop_loss"),
+            key: levels.get(key) for key in ("symbol", *_RECOMMENDATION_LEVELS)
         }
         signals[idx] = _normalize_signal(updated)
         save_signals(signals)
         return
 
 
-def set_entry_reached(signal_id: str, fields: dict | None) -> dict | None:
+@_store.transaction
+def set_entry_reached(
+    signal_id: str, fields: dict | None, *, expected: dict | None = None,
+) -> dict | None:
     """
     Publish (fields = {at, price, extended, level, hit_id, by}) or withdraw
     (fields = None) the "entry reached" facts on a signal. Called only from an
@@ -375,6 +380,8 @@ def set_entry_reached(signal_id: str, fields: dict | None) -> dict | None:
     for idx, signal in enumerate(signals):
         if signal.get("id") != signal_id:
             continue
+        if expected is not None and (signal != expected or (fields and not is_live(signal))):
+            raise SignalChanged(signal_id)
         updated = dict(signal)
         for k in ENTRY_REACHED_FIELDS:
             updated.pop(k, None)

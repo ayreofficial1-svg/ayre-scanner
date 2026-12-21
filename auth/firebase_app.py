@@ -16,6 +16,7 @@ import os
 import json
 import base64
 import threading
+import time
 
 from config.settings import (
     FIREBASE_SERVICE_ACCOUNT_JSON,
@@ -34,7 +35,8 @@ APP_NAME = "ayre-push"
 
 _lock = threading.Lock()
 _app = None
-_init_failed = False
+_retry_at = 0.0
+_backoff = 2.0
 
 
 def credential_source() -> str | None:
@@ -63,28 +65,25 @@ def _build_credential():
 
 def get_app():
     """Initialise the Firebase app once. Returns it, or None if unavailable."""
-    global _app, _init_failed
-    if _app is not None:
+    global _app, _retry_at, _backoff
+    if _app is not None or not SDK_AVAILABLE:
         return _app
-    if _init_failed or not SDK_AVAILABLE:
-        return None
     with _lock:
-        if _app is not None:
+        if _app is not None or time.monotonic() < _retry_at:
             return _app
         try:
             cred = _build_credential()
             if cred is None:
-                _init_failed = True
                 return None
             _app = firebase_admin.initialize_app(cred, name=APP_NAME)
-            print("   🔔  Firebase Admin initialised")
-        except Exception as e:
-            _init_failed = True
-            print(f"   ⚠️   Firebase Admin init failed — {e}")
+        except Exception as exc:
+            _retry_at = time.monotonic() + _backoff
+            print(f"Firebase Admin unavailable ({type(exc).__name__}), retry in {_backoff:g}s")
+            _backoff = min(300.0, 2 * _backoff)
             return None
-    return _app
+        return _app
 
 
 def is_configured() -> bool:
     """True when Firebase can actually be attempted (SDK + credentials present)."""
-    return SDK_AVAILABLE and credential_source() is not None and not _init_failed
+    return SDK_AVAILABLE and credential_source() is not None and time.monotonic() >= _retry_at

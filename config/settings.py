@@ -154,8 +154,8 @@ WATCHLIST_TTL_DAYS = 5
 # content, exit calls, push-device list) live on the Railway Volume when
 # PERSISTENT_DATA_DIR (or Railway's own RAILWAY_VOLUME_MOUNT_PATH) is set;
 # otherwise they stay at these relative paths exactly as before.
-# Everything else (scan_results/, logs/, caches, tokens, uploads) stays on the
-# normal disk. See config/persistence.py.
+# The Nifty 500 snapshot and uploaded images can also use the volume.
+# Scan results, logs and tokens stay on local disk.
 
 # ── Alert deduplication ✅ ─────────────────────────────────────────────────────
 WATCHLIST_FILE = _persist("watchlist.json")
@@ -168,7 +168,13 @@ APP_LEARN_FILE         = _persist("app_learn.json")
 APP_INSIGHTS_FILE      = _persist("app_insights.json")
 APP_WEEKLY_REPORT_FILE = _persist("app_weekly_report.json")
 APP_EXITS_FILE         = _persist("app_exits.json")   # exit calls sent from the Signals tab
-APP_ASSET_DIR          = "static/uploads"
+# Keep uploads outside the React build. When a volume was explicitly
+# configured, a write failure must never silently redirect to local storage.
+_asset_root = _env_str("PERSISTENT_DATA_DIR") or _env_str("RAILWAY_VOLUME_MOUNT_PATH")
+APP_ASSET_EPHEMERAL = not _asset_root and bool(_env_str("RAILWAY_PROJECT_ID"))
+if not _asset_root:
+    _asset_root = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instance")
+APP_ASSET_DIR = os.path.abspath(os.path.join(_asset_root, "uploads"))
 # Optional: restrict POST/DELETE on /api/signals and /api/learn to a subset of
 # SCANNER_USERS. Comma-separated usernames, e.g. "raghav,admin".
 # If unset, any authenticated session may write (matches today's single-tier auth).
@@ -262,10 +268,10 @@ FIREBASE_SERVICE_ACCOUNT_BASE64 = os.getenv("FIREBASE_SERVICE_ACCOUNT_BASE64", "
 # Must match on both sides or Android silently drops to a low-priority channel.
 PUSH_ANDROID_CHANNEL_ID = "ayre_signals"
 
-# Hard cap on stored device tokens — the registration endpoint is anonymous
-# (the app runs without its login gate), so it must not be able to grow the
-# file without bound.
+# Count distinct registered tokens, not sign-ins. Refreshing an existing
+# token is allowed even when the account is at its limit.
 PUSH_MAX_DEVICES = 50000
+PUSH_MAX_DEVICES_PER_UID = max(1, int(_env_str("PUSH_MAX_DEVICES_PER_UID", "10")))
 
 
 # ── Scan completeness / persistence ──────────────────────────────────────────
@@ -301,9 +307,9 @@ SCAN_RESUME_MAX_AGE_SECONDS = 600
 
 
 # ── Mobile-app user authentication (Firebase ID tokens) ──────────────────────
-# When true, app-readable endpoints also require the Firebase account's email
-# to be verified (403 "email_not_verified" otherwise). Off by default; enforcing
-# it later is just this setting plus the app's existing verify prompt.
+# Protect recommendations and registration by default. Keep Learn, reports
+# and onboarding accessible unless the broader existing switch is enabled.
+APP_VERIFY_RECOMMENDATIONS = _env_str("APP_VERIFY_RECOMMENDATIONS", "true").lower() in {"1", "true", "yes", "on"}
 APP_REQUIRE_VERIFIED_EMAIL = os.getenv("APP_REQUIRE_VERIFIED_EMAIL", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 

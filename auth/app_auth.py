@@ -42,7 +42,7 @@ def extract_bearer(header_value: str | None) -> str | None:
     return token or None
 
 
-def verify_bearer(token: str):
+def verify_bearer(token: str, *, check_revoked: bool = False):
     """Verify a Firebase ID token. See module docstring for the return shape."""
     if _fb_auth is None or not firebase_app.is_configured():
         return None, (503, "auth_unavailable", "Sign-in service is temporarily unavailable")
@@ -53,7 +53,7 @@ def verify_bearer(token: str):
         decoded = _fb_auth.verify_id_token(
             token,
             app=app_obj,
-            check_revoked=False,
+            check_revoked=check_revoked,
             clock_skew_seconds=CLOCK_SKEW_SECONDS,
         )
     except _fb_auth.ExpiredIdTokenError:
@@ -62,10 +62,12 @@ def verify_bearer(token: str):
         return None, (401, "app_token_invalid", "Session is no longer valid")
     except _fb_auth.UserDisabledError:
         return None, (401, "app_token_invalid", "Account is disabled")
-    except (ValueError, _fb_auth.InvalidIdTokenError):
-        return None, (401, "app_token_invalid", "Invalid sign-in token")
+    except _fb_auth.UserNotFoundError:
+        return None, (401, "app_token_invalid", "Account is unavailable")
     except _fb_auth.CertificateFetchError:
         return None, (503, "auth_unavailable", "Sign-in service is temporarily unavailable")
+    except (ValueError, _fb_auth.InvalidIdTokenError):
+        return None, (401, "app_token_invalid", "Invalid sign-in token")
     except Exception:
         return None, (503, "auth_unavailable", "Sign-in service is temporarily unavailable")
 

@@ -85,10 +85,7 @@ def _check_credentials() -> None:
             "FYERS_TOTP_KEY is not a valid Base32 TOTP secret."
         ) from exc
 
-    print(
-        f"   Credentials loaded for {FYERS_CLIENT_ID} "
-        f"(app {FYERS_APP_ID_FULL})"
-    )
+    print("   FYERS credentials loaded")
 
 
 def _clear_cached_token() -> None:
@@ -222,10 +219,9 @@ def _response_json(
         ) from exc
 
     if response.status_code not in expected_statuses or body.get("s") == "error":
-        message = body.get("message") or body.get("error") or str(body)
         raise RuntimeError(
             f"FYERS {step} failed (HTTP {response.status_code}, "
-            f"code {body.get('code')}): {message}"
+            f"code {body.get('code')})."
         )
     return body
 
@@ -356,8 +352,7 @@ def _generate_access_token() -> str:
     if not token:
         raise RuntimeError(
             "FYERS access-token exchange failed "
-            f"(code {token_response.get('code')}): "
-            f"{token_response.get('message') or token_response}"
+            f"(code {token_response.get('code')})."
         )
     print("   Step 5/6: API access token generated")
     return token
@@ -422,25 +417,18 @@ def connect_fyers() -> fyersModel.FyersModel:
                 except RuntimeError as exc:
                     sys.exit(str(exc))
                 print("   Step 6/6: token validated and cached")
-            name = profile.get("data", {}).get("name", FYERS_CLIENT_ID)
-            print(f"   Connected as {name} ({FYERS_CLIENT_ID})")
+            print("   Connected to FYERS")
             return fyers
 
-        error_message = (
-            profile.get("message")
-            or profile.get("error")
-            or profile.get("s")
-            or str(profile)
-        )
         if attempt == 0:
             print(
                 "   Profile validation rejected the cached token "
-                f"({error_message}); clearing it and retrying..."
+                f"(code {profile.get('code')}). Clearing it and retrying..."
             )
             _clear_cached_token()
             token = None
             continue
-        sys.exit(f"FYERS profile validation failed after retry: {profile}")
+        sys.exit(f"FYERS profile validation failed after retry (code {profile.get('code')}).")
 
     sys.exit("FYERS authentication failed.")
 
@@ -454,8 +442,7 @@ def reconnect_fyers() -> fyersModel.FyersModel:
     fyers = _build_fyers_client(token)
     profile = fyers.get_profile()
     if str(profile.get("code")) != "200":
-        raise RuntimeError(f"Re-auth profile check failed: {profile}")
+        raise RuntimeError(f"Re-auth profile check failed (code {profile.get('code')}).")
     _save_token(token)
-    name = profile.get("data", {}).get("name", FYERS_CLIENT_ID)
-    print(f"   ✅ Re-authenticated as {name}")
+    print("   ✅ FYERS re-authenticated")
     return fyers

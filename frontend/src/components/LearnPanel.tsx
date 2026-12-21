@@ -105,9 +105,10 @@ export default function LearnPanel() {
     body.append('file', file)
     try {
       const res = await fetch('/api/uploads', { method: 'POST', body })
-      const data = await res.json().catch(() => ({})) as { url?: string; error?: string }
+      const data = await res.json().catch(() => ({})) as { url?: string; error?: string; warning?: string }
       if (!res.ok || !data.url) throw new Error(data.error || 'Upload failed')
       setForm(f => ({ ...f, image_url: data.url! }))
+      setError(data.warning ?? null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed')
     }
@@ -171,8 +172,8 @@ export default function LearnPanel() {
           <input value={form.image_url} onChange={e => setForm(f => ({ ...f, image_url: e.target.value }))} placeholder="/uploads/example.webp" />
         </label>
         <label className="field">
-          <span>Upload Image</span>
-          <input type="file" accept="image/*" onChange={e => uploadAsset(e.target.files?.[0] ?? null)} />
+          <span>Upload still image (up to 5 MiB)</span>
+          <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={e => uploadAsset(e.target.files?.[0] ?? null)} />
         </label>
         <label className="field">
           <span>Tags</span>

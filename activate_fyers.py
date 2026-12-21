@@ -117,7 +117,6 @@ def main():
     oauth_url = f"https://api-t1.fyers.in/api/v3/generate-authcode?{params}"
     
     print("Opening browser for Fyers login...")
-    print(f"URL: {oauth_url}\n")
     
     try:
         webbrowser.open(oauth_url)
@@ -130,7 +129,6 @@ def main():
     # Wait for the auth code (timeout after 5 minutes)
     if capture_event.wait(timeout=300):
         print(f"\n[SUCCESS] Authorization received!")
-        print(f"Auth Code: {captured_auth_code[:20]}...\n")
         
         print("Your Fyers app is now authorized.")
         print("You can now run: python main.py\n")

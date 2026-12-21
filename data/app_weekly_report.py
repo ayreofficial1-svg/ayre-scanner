@@ -82,12 +82,12 @@ are historical performance records, and preserving them (just hidden from
 the public GET) is more useful than losing them outright.
 """
 
-import os
-import json
 import uuid
 import datetime
 from config.settings import APP_WEEKLY_REPORT_FILE
-from config.persistence import atomic_write_json
+from config.persistence import ContentStore
+
+_store = ContentStore()
 
 # The only two outcome spellings accepted anywhere in this feature.
 VALID_OUTCOMES = {"target", "stop_loss"}
@@ -187,38 +187,29 @@ def load_reports(enabled_only: bool = False) -> list[dict]:
     uses for the consumer app; the website's own list passes ?all=1 to see
     everything, including hidden reports, so it can still edit/restore them).
     """
-    reports: list[dict] = []
-    if os.path.exists(APP_WEEKLY_REPORT_FILE):
-        try:
-            with open(APP_WEEKLY_REPORT_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    reports = data
-        except Exception:
-            pass
-
-    normalized = [_normalize_report(r) for r in reports if isinstance(r, dict)]
-    if enabled_only:
-        normalized = [r for r in normalized if r.get("enabled", True)]
-    # Newest week first -> sort ascending by the key above, then reverse.
-    return sorted(normalized, key=_sort_key, reverse=True)
+    return _store.load(
+        APP_WEEKLY_REPORT_FILE, _normalize_report, _sort_key, reverse=True,
+        visible=(lambda row: row["enabled"]) if enabled_only else None,
+    )
 
 
 def get_report(report_id: str, enabled_only: bool = False) -> dict | None:
     """Look up a single report by id. Returns None if not found (or, when
     enabled_only=True, if it exists but is hidden/soft-deleted)."""
-    for r in load_reports():
-        if r.get("id") == report_id:
-            if enabled_only and not r.get("enabled", True):
-                return None
-            return r
-    return None
+    matches = _store.load(
+        APP_WEEKLY_REPORT_FILE, _normalize_report, _sort_key, reverse=True,
+        visible=lambda row: row.get("id") == report_id,
+    )
+    if not matches or (enabled_only and not matches[0]["enabled"]):
+        return None
+    return matches[0]
 
 
 def save_reports(reports: list[dict]) -> None:
-    atomic_write_json(APP_WEEKLY_REPORT_FILE, reports)
+    _store.save(APP_WEEKLY_REPORT_FILE, reports)
 
 
+@_store.transaction
 def add_report(week_start: str, week_end: str, stocks: list[dict], **fields) -> dict:
     """
     Create a new weekly report. `stocks` is the full row list for the week
@@ -244,6 +235,7 @@ def add_report(week_start: str, week_end: str, stocks: list[dict], **fields) -> 
     return entry
 
 
+@_store.transaction
 def update_report(
     report_id: str,
     week_start: str | None,

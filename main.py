@@ -65,7 +65,7 @@ from config.settings import (
     FYERS_APP_ID_FULL,
 )
 from data.symbols import (
-    fetch_nifty500, fetch_nifty500_with_meta, get_universe_meta,
+    cached_nifty500_with_meta, fetch_nifty500_with_meta,
     plain_constituents_for_market, SENSEX30,
 )
 from data.fyers_stream import stream as _fyers_stream
@@ -112,11 +112,13 @@ from data.scan_store import (
 )
 from utils.scan_control import ScanCancelled, FyersAuthError
 from data.market_close import load_close_snapshot
-from config.settings import APP_ASSET_DIR
+from data import app_uploads
+from config.persistence import StoreReadError
+from data.app_signals import SignalChanged
 from config.settings import APP_REQUIRE_VERIFIED_EMAIL
 from config.settings import APP_ENTRY_REACHED_ENABLED
 from data.app_signal_payload import to_app_signal
-from auth import app_auth
+from auth import app_auth, mobile_policy
 from flask import g
 from config.settings import RA_REGISTRATION_NUMBER, DISCLAIMER
 
@@ -124,11 +126,6 @@ try:
     from flask import Flask, jsonify, request, send_from_directory, session
 except ImportError:
     sys.exit("❌  Flask not installed. Run: pip install flask")
-
-try:
-    from werkzeug.utils import secure_filename
-except ImportError:
-    secure_filename = None
 
 try:
     from flask_cors import CORS
@@ -142,6 +139,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.environ.get("SESSION_SECRET") or os.urandom(32)
 app.config.update(
+    MAX_CONTENT_LENGTH=1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
@@ -154,7 +152,7 @@ else:
     @app.after_request
     def _add_cors_headers(response):
         response.headers["Access-Control-Allow-Origin"]  = "*"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Firebase-AppCheck, If-None-Match"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         return response
 
@@ -417,7 +415,7 @@ def _refresh_symbols(force_if_incomplete: bool = False) -> None:
                 print(f"🔄  Symbol universe updated: {len(_symbols)} → {len(fresh)} stocks "
                       f"(added {added[:15]}, removed {dropped[:15]})")
             _set_universe(fresh, fresh_meta)
-            if fresh_complete:
+            if fresh_complete and "last_good_cache" not in fresh_meta.get("source", ""):
                 _symbols_ok_on = today
         else:
             print(f"⚠️   Symbol refresh returned {len(fresh or [])} stocks "
@@ -495,11 +493,10 @@ _APP_ACCOUNT_RULES = {
     "/api/account/delete",
 }
 
-# Account rules that work for an unverified email too: someone who never
-# verified must still be able to delete their own account.
-_APP_ACCOUNT_RULES_UNVERIFIED_OK = {
-    "/api/account/delete",
-}
+# Users must be able to opt out or remove their account before verifying.
+_UNVERIFIED_OK = {"/api/account/delete", "/api/devices/unregister", "/api/app/me"}
+_VERIFIED_CONTENT = {"/api/signals", "/api/devices/register"}
+_REVALIDATE = {"/api/learn", "/api/insights", "/api/weekly-report", "/api/compliance"}
 
 # Website login throttle (in-memory, per client IP). Website only.
 _LOGIN_WINDOW_SECONDS = 15 * 60
@@ -602,10 +599,6 @@ def _is_admin() -> bool:
     return session.get("username") in admins
 
 
-def _is_static_asset(path: str) -> bool:
-    return bool(path and os.path.isfile(os.path.join(STATIC_DIR, path)))
-
-
 # Endpoints a signed-in APP user (Firebase Bearer token) may call — read-only
 # GETs the Flutter app uses. Matched against the Flask route rule. Anything not
 # listed here is admin-only (cookie session) by default.
@@ -624,6 +617,29 @@ def _auth_error(status: int, code: str, message: str):
     return jsonify({"authenticated": False, "error": message, "code": code}), status
 
 
+@app.errorhandler(413)
+def _payload_too_large(_error):
+    return jsonify(error="Request too large", code="payload_too_large"), 413
+
+
+@app.errorhandler(StoreReadError)
+def _store_unavailable(error):
+    app.logger.error("Content store unavailable: %s", error)
+    return jsonify(error="Content temporarily unavailable", code="store_unavailable"), 503
+
+
+@app.errorhandler(SignalChanged)
+def _signal_conflict(_error):
+    return jsonify(error="The recommendation changed. Refresh and try again.",
+                   code="signal_changed"), 409
+
+
+def _too_many_requests(seconds):
+    response = jsonify(error="Please wait before trying again", code="rate_limited")
+    response.headers["Retry-After"] = str(seconds)
+    return response, 429
+
+
 @app.before_request
 def _require_authentication():
     g.app_user = None
@@ -631,49 +647,77 @@ def _require_authentication():
         return None
     if request.path in _AUTH_PUBLIC_API:
         return None
-    if request.path.startswith("/assets/") or _is_static_asset(request.path.lstrip("/")):
-        return None
     if not request.path.startswith("/api/"):
+        # Do not serve legacy uploads through aliases of the static catch-all.
+        if request.endpoint in {"static", "serve_react"}:
+            parts = request.path.replace("\\", "/").lower().split("/")
+            if ".." in parts or "uploads" in parts:
+                return "", 404
         return None
 
     rule = request.url_rule.rule if request.url_rule else ""
+    account = rule in _APP_ACCOUNT_RULES
+    if rule == "/api/uploads":
+        request.max_content_length = app_uploads.MAX_REQUEST_BYTES
+        request.max_form_parts = 4
+    elif account:
+        request.max_content_length = 16 * 1024
+    if request.content_length is not None and request.content_length > request.max_content_length:
+        return _payload_too_large(None)
 
-    # App-account endpoints: a valid app token is mandatory.
-    if rule in _APP_ACCOUNT_RULES:
-        token = app_auth.extract_bearer(request.headers.get("Authorization"))
-        if not token:
-            return _auth_error(401, "app_auth_required", "Authentication required")
-        user, err = app_auth.verify_bearer(token)
-        if err:
-            return _auth_error(*err)
-        if (
-            APP_REQUIRE_VERIFIED_EMAIL
-            and not user["email_verified"]
-            and rule not in _APP_ACCOUNT_RULES_UNVERIFIED_OK
-        ):
-            return _auth_error(403, "email_not_verified", "Verify your email to continue")
-        g.app_user = user
+    # A website session never authorizes an account operation.
+    if not account and _is_authenticated():
         return None
 
-    # Website admin: cookie session (unchanged).
-    if _is_authenticated():
-        return None
-
-    # App user: Firebase ID token.
+    delay = mobile_policy.addresses.wait(mobile_policy.client_address(request))
+    if delay:
+        return _too_many_requests(delay)
     token = app_auth.extract_bearer(request.headers.get("Authorization"))
-    if token:
-        user, err = app_auth.verify_bearer(token)
+    if not token:
+        return _auth_error(401, "app_auth_required", "Authentication required")
+    if not account and (request.method not in ("GET", "HEAD") or rule not in _APP_READABLE_RULES):
+        return _auth_error(403, "forbidden", "Not allowed")
+
+    # Only trust a UID after verifying the signature. Throttle it before
+    # doing expensive online account checks or App Check key lookups.
+    user, err = app_auth.verify_bearer(token)
+    if err:
+        return _auth_error(*err)
+    delay = mobile_policy.accounts.wait(user["uid"])
+    if not delay and account:
+        delay = mobile_policy.writes.wait(user["uid"])
+    if delay:
+        return _too_many_requests(delay)
+    err = mobile_policy.verify_app_check(request.headers.get("X-Firebase-AppCheck"))
+    if err:
+        return _auth_error(*err)
+    if account or rule in {"/api/signals", "/api/app/me"}:
+        user, err = app_auth.verify_bearer(token, check_revoked=True)
         if err:
             return _auth_error(*err)
-        if request.method not in ("GET", "HEAD") or rule not in _APP_READABLE_RULES:
-            return _auth_error(403, "forbidden", "Not allowed")
-        if APP_REQUIRE_VERIFIED_EMAIL and not user["email_verified"]:
-            return _auth_error(403, "email_not_verified", "Verify your email to continue")
-        g.app_user = user
-        return None
+    require_email = APP_REQUIRE_VERIFIED_EMAIL or (
+        _cfg.APP_VERIFY_RECOMMENDATIONS and rule in _VERIFIED_CONTENT
+    )
+    if require_email and rule not in _UNVERIFIED_OK and not user["email_verified"]:
+        return _auth_error(403, "email_not_verified", "Verify your email to continue")
+    g.app_user = user
+    return None
 
-    # Anonymous: always refused (no bypass).
-    return _auth_error(401, "app_auth_required", "Authentication required")
+
+@app.after_request
+def _private_api_responses(response):
+    if not request.path.startswith("/api/"):
+        return response
+    if (getattr(g, "app_user", None) and request.method in {"GET", "HEAD"}
+            and request.path in _REVALIDATE and response.status_code == 200):
+        # Compute only after auth, publication windows and filtering. Never
+        # allow a shared cache, or a 304 in place of an access denial.
+        response.headers["Cache-Control"] = "private, no-cache"
+        response.vary.update(("Authorization", "Cookie", "X-Firebase-AppCheck"))
+        response.add_etag()
+        return response.make_conditional(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/app/me")
@@ -860,7 +904,9 @@ def api_backtest_universe():
                                                  the last shown backtest says about it
     """
     try:
-        _refresh_symbols()
+        # The audit view can show the provisional snapshot while NSE responds.
+        if not _symbols_lock.locked():
+            _refresh_symbols()
     except Exception as exc:
         print(f"⚠️   Universe refresh failed: {exc}")
     out: dict = {
@@ -1148,8 +1194,8 @@ def _run_backtest_job(job_id: str, target_date: datetime.date, topup_base: dict 
     try:
         print(f"🧪  Backtest API request: date={target_date.isoformat()}")
         _refresh_symbols(force_if_incomplete=True)
-        if _symbols is None:
-            _set_universe(*fetch_nifty500_with_meta())
+        if not _symbols:
+            raise RuntimeError("Stock universe unavailable. Please retry the backtest shortly.")
         if _fyers is None:
             _fyers = reconnect_fyers()
         BACKTEST_PROGRESS.set_total(len(_symbols))
@@ -1343,6 +1389,16 @@ def _format_ist(dt: datetime.datetime | None) -> str | None:
     return dt.astimezone(_IST).strftime("%d %b %Y %H:%M:%S")
 
 
+@app.get("/healthz")
+def healthz():
+    """Railway probe. Avoid disk, external APIs, credentials and market data."""
+    workers = _background_threads
+    healthy = bool(workers) and all(worker.is_alive() for worker in workers)
+    response = jsonify(status="ok" if healthy else "unavailable")
+    response.cache_control.no_store = True
+    return response, 200 if healthy else 503
+
+
 @app.route("/api/status")
 def api_status():
     """
@@ -1461,6 +1517,14 @@ def api_system_overview():
     sweep_health = _sweep.health()
     audit = push_audit.recent(5)
     return jsonify({
+        "background_threads": {worker.name: worker.is_alive() for worker in _background_threads},
+        "universe": {
+            "source": _symbols_meta.get("source"),
+            "count": len(_symbols or []),
+            "complete": _symbols_complete(),
+            "refreshing": _symbols_lock.locked(),
+            "saved_at": _symbols_meta.get("list_saved_at"),
+        },
         "fyers": {
             "calls_last_minute": sweep_health.get("fyers_calls_last_minute"),
             "cap_per_minute": sweep_health.get("fyers_calls_per_minute_cap"),
@@ -1647,7 +1711,7 @@ def api_entries_dismiss(hit_id: str):
         if not active:
             clear = ("draft_signal_id",)
         elif not sig.get("published"):
-            delete_signal(linked)               # soft: hides the unpublished draft only
+            delete_signal(linked, expected=sig)  # Do not hide a just-published draft.
             draft_removed = True
             clear = ("draft_signal_id",)
             print(f"   📝  Draft {hit.get('symbol')} removed by {admin} (hit dismissed) — nothing sent")
@@ -1782,7 +1846,7 @@ def api_entries_publish_reached(hit_id: str):
             "level": hit.get("level"),
             "hit_id": hit_id,
             "by": admin,
-        })
+        }, expected=signal)
         if entry is None:
             return jsonify({"error": "Signal not found"}), 404
         entry_hits.set_status(hit_id, "entry_reached_published", admin)
@@ -2119,20 +2183,12 @@ def api_ranges_exit():
 def api_upload_asset():
     if not _is_admin():
         return jsonify({"error": "Admin access required"}), 403
-    if "file" not in request.files:
-        return jsonify({"error": "file is required"}), 400
-    file = request.files["file"]
-    if not file.filename:
-        return jsonify({"error": "filename is required"}), 400
-    filename = secure_filename(file.filename) if secure_filename else os.path.basename(file.filename)
-    ext = os.path.splitext(filename)[1].lower()
-    if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}:
-        return jsonify({"error": "Unsupported asset type"}), 400
-    os.makedirs(APP_ASSET_DIR, exist_ok=True)
-    stored = f"{uuid.uuid4().hex}{ext}"
-    path = os.path.join(APP_ASSET_DIR, stored)
-    file.save(path)
-    return jsonify({"url": f"/uploads/{stored}"})
+    return app_uploads.upload_response()
+
+
+@app.get("/uploads/<path:filename>")
+def serve_uploaded_asset(filename):
+    return app_uploads.serve_asset(filename)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2427,7 +2483,7 @@ def _set_signal_publication(signal_id: str, publish: bool):
     if bool(current.get("published")) == publish:
         return jsonify({"signal": current, "changed": False})
 
-    entry = set_published(signal_id, publish, session.get("username"))
+    entry = set_published(signal_id, publish, session.get("username"), expected=current)
     if entry is None:
         return jsonify({"error": "Signal not found"}), 404
 
@@ -2467,7 +2523,7 @@ def _manual_signal_notification(signal: dict, kind: str, payload: dict) -> dict:
     except manual_push.SendRefused as refused:
         return {"ok": False, "code": refused.code, "error": refused.message,
                 "status": refused.status}
-    set_notification_state(signal["id"], kind)
+    set_notification_state(signal["id"], kind, sent=signal)
     return {"ok": True, "audience": result["audience"], "kind": kind}
 
 
@@ -2690,9 +2746,11 @@ def api_devices_register():
     Body: {"token": "...", "platform": "android"|"ios",
            "signals": true, "app_version": "2.0.0"}
     """
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("token"), str):
+        return jsonify(error="A device token is required"), 400
     entry = register_device(
-        token=str(payload.get("token") or ""),
+        token=payload["token"],
         platform=str(payload.get("platform") or ""),
         signals=payload.get("signals", True) is not False,
         app_version=payload.get("app_version"),
@@ -2706,8 +2764,10 @@ def api_devices_register():
 @app.route("/api/devices/unregister", methods=["POST"])
 def api_devices_unregister():
     """Called when the user switches push off in Settings."""
-    payload = request.get_json(silent=True) or {}
-    unregister_device(str(payload.get("token") or ""), uid=g.app_user["uid"])
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("token"), str):
+        return jsonify(error="A device token is required"), 400
+    unregister_device(payload["token"], uid=g.app_user["uid"])
     return jsonify({"registered": False})
 
 
@@ -3223,6 +3283,8 @@ def _do_scan(lock_held: bool = False):
             return
 
         _refresh_symbols(force_if_incomplete=True)
+        if not _symbols:
+            raise RuntimeError("Stock universe unavailable. No scan results were replaced.")
         LIVE_PROGRESS.set_total(len(_symbols or []))
         _uni_warn = None
         if not _symbols_complete():
@@ -3639,7 +3701,7 @@ def _build_stream_universe() -> dict[str, list[str]]:
     }
 
 
-def _start_fyers_stream_poller(check_interval_seconds: int = 30) -> None:
+def _start_fyers_stream_poller(check_interval_seconds: int = 30) -> threading.Thread:
     """
     Background thread, independent of _scan_loop(), that opens/closes the
     single Fyers Data WebSocket connection based on the same conditions the
@@ -3683,6 +3745,7 @@ def _start_fyers_stream_poller(check_interval_seconds: int = 30) -> None:
 
     t = threading.Thread(target=_poll, daemon=True, name="fyers-stream-poller")
     t.start()
+    return t
 
 
 def _scan_loop() -> None:
@@ -3891,8 +3954,12 @@ def _history_loop() -> None:
                 _history_cancel.clear()
                 failed = False
                 try:
-                    if not _symbols_complete():
+                    # On boot, wait for membership and Fyers hints before
+                    # committing a day's history, even with a full disk cache.
+                    if _symbols_ok_on is None or not _symbols_complete():
                         _refresh_symbols(force_if_incomplete=True)
+                    if not _symbols:
+                        raise RuntimeError("Stock universe unavailable. Keeping the previous history.")
                     client = _ensure_fyers_today()
                     for _attempt in (1, 2):
                         try:
@@ -4176,7 +4243,7 @@ def _refresh_quotes() -> None:
         _quotes_updated_at = datetime.datetime.now().isoformat()
 
 
-def _start_quotes_poller(interval_seconds: int = 15) -> None:
+def _start_quotes_poller(interval_seconds: int = 15) -> threading.Thread:
     def _poll():
         while not (_state["signals"] or _state["watchlist_items"]):
             time.sleep(2)
@@ -4194,6 +4261,7 @@ def _start_quotes_poller(interval_seconds: int = 15) -> None:
 
     t = threading.Thread(target=_poll, daemon=True, name="quotes-poller")
     t.start()
+    return t
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4629,6 +4697,7 @@ def _get_nse_session() -> requests.Session:
 
 _startup_lock = threading.Lock()
 _startup_done = False
+_background_threads: tuple[threading.Thread, ...] = ()
 
 
 def start_background_services() -> bool:
@@ -4642,14 +4711,14 @@ def start_background_services() -> bool:
     It never opens a browser and never starts a web server, so it is the same
     code path for `python main.py` (local) and gunicorn (Railway).
     """
-    global _fyers, _symbols, _close_snapshot, _startup_done
+    global _close_snapshot, _startup_done, _background_threads
 
     with _startup_lock:
         if _startup_done:
             return False
         _startup_done = True   # set first so a failure below is never retried into duplicate threads
 
-        _set_universe(*fetch_nifty500_with_meta())
+        _set_universe(*cached_nifty500_with_meta())
         print("   Auth will run automatically after Yahoo/NSE confirm a trading day, before the first scan slot.")
 
         # Restore the cached universe stats (internal scanner output, not served
@@ -4699,18 +4768,27 @@ def start_background_services() -> bool:
             f"\n🔄  Starting fixed-slot scan loop "
             f"({slot_labels[0]}–{slot_labels[-1]} IST via {', '.join(slot_labels)}) …"
         )
-        threading.Thread(target=_scan_loop, daemon=True, name="scan-loop").start()
-        threading.Thread(target=_history_loop, daemon=True, name="history-store-loop").start()
-        threading.Thread(target=_sweep_loop, daemon=True, name="sweep-loop").start()
-
+        # Only the scanner jobs need NSE. Keep this one-shot refresh off the
+        # HTTP worker's startup path and out of the long-running thread probe.
+        threading.Thread(target=_refresh_symbols, daemon=True, name="universe-refresh").start()
+        workers = [threading.Thread(target=_scan_loop, daemon=True, name="scan-loop")]
+        if history_store.is_enabled():
+            workers.append(threading.Thread(target=_history_loop, daemon=True, name="history-store-loop"))
+        if _cfg.SWEEP_MODE != "off":
+            workers.append(threading.Thread(target=_sweep_loop, daemon=True, name="sweep-loop"))
+        for worker in workers:
+            worker.start()
 
         if push_alerts.is_configured():
             print("🔔  Push notifications enabled (FCM)")
         else:
             print("🔕  Push notifications off — set FIREBASE_SERVICE_ACCOUNT_JSON to enable")
 
-        _start_quotes_poller(interval_seconds=15)
-        _start_fyers_stream_poller(check_interval_seconds=30)
+        workers.append(_start_quotes_poller(interval_seconds=15))
+        workers.append(_start_fyers_stream_poller(check_interval_seconds=30))
+        # Publish the complete set in one assignment. A disabled job or a
+        # completed one-shot is intentionally absent from the health check.
+        _background_threads = tuple(workers)
 
     return True
 

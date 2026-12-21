@@ -30,12 +30,11 @@ the read-modify-write cycle because registrations arrive on Flask request
 threads while pushes prune from a background thread.
 """
 
-import os
-import json
 import threading
 import datetime
 
-from config.settings import APP_DEVICES_FILE, PUSH_MAX_DEVICES
+from config.persistence import atomic_write_json, read_record_map
+from config.settings import APP_DEVICES_FILE, PUSH_MAX_DEVICES, PUSH_MAX_DEVICES_PER_UID
 
 _lock = threading.Lock()
 
@@ -57,21 +56,11 @@ def _valid_token(token: str) -> bool:
 
 
 def _load() -> dict[str, dict]:
-    if not os.path.exists(APP_DEVICES_FILE):
-        return {}
-    try:
-        with open(APP_DEVICES_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    return read_record_map(APP_DEVICES_FILE)
 
 
 def _save(devices: dict[str, dict]) -> None:
-    tmp = f"{APP_DEVICES_FILE}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(devices, f, indent=2)
-    os.replace(tmp, APP_DEVICES_FILE)   # atomic: a crash never leaves half a file
+    atomic_write_json(APP_DEVICES_FILE, devices, indent=None)
 
 
 def register_device(
@@ -98,6 +87,10 @@ def register_device(
         existing = devices.get(token)
         if existing is None and len(devices) >= PUSH_MAX_DEVICES:
             return None
+        if uid and (existing or {}).get("uid") != uid:
+            count = sum(row.get("uid") == uid for row in devices.values())
+            if count >= PUSH_MAX_DEVICES_PER_UID:
+                return None
         now = _now_iso()
         entry = {
             "token"        : token,
@@ -108,6 +101,11 @@ def register_device(
             "registered_at": (existing or {}).get("registered_at", now),
             "last_seen_at" : now,
         }
+        # The app syncs on every resume. Persist preference, account or
+        # version changes immediately, but coalesce unchanged daily heartbeats.
+        if existing and str(existing.get("last_seen_at"))[:10] == now[:10]:
+            if all(existing.get(k) == v for k, v in entry.items() if k != "last_seen_at"):
+                return existing
         devices[token] = entry
         _save(devices)
         return entry

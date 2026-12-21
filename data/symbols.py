@@ -22,6 +22,8 @@ import threading
 import requests
 import pandas as pd
 
+from config.persistence import resolve
+
 NSE_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -188,7 +190,11 @@ def _fetch_rows_from_csv(url: str, session: requests.Session | None = None) -> d
         return _parse(pd.read_csv(io.StringIO(resp.text)))
     except Exception:
         try:
-            return _parse(pd.read_csv(url))
+            # Retry without NSE-specific headers, but never let an unbounded
+            # pandas URL read hold the universe refresh lock.
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            return _parse(pd.read_csv(io.StringIO(response.text)))
         except Exception:
             return {}
 
@@ -276,7 +282,7 @@ def fetch_nifty50() -> list[str]:
 
 
 # ── Nifty 500 universe ───────────────────────────────────────────────────────
-NIFTY500_CACHE_FILE = "nifty500_universe.json"   # last COMPLETE official list
+NIFTY500_CACHE_FILE = resolve("nifty500_universe.json")  # last complete official list
 _N500_MIN_USABLE = 450          # below this a fetched list is ignored entirely
 _N500_COMPLETE_RANGE = (490, 510)
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -295,20 +301,23 @@ def _is_complete(n: int) -> bool:
     return lo <= n <= hi
 
 
-def _save_universe_cache(rows: dict[str, str | None], source: str) -> None:
+def _save_universe_cache(rows: dict[str, str | None], source: str) -> str | None:
     """Only ever called with a COMPLETE list, so a truncated fetch can never poison the fallback."""
     try:
+        saved_at = datetime.datetime.now(_IST).isoformat()
         tmp = NIFTY500_CACHE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({
-                "saved_at": datetime.datetime.now(_IST).isoformat(),
+                "saved_at": saved_at,
                 "source": source,
                 "symbols": list(rows),
                 "isins": {k: v for k, v in rows.items() if v},
             }, f)
         os.replace(tmp, NIFTY500_CACHE_FILE)
-    except Exception:
-        pass
+        return saved_at
+    except OSError as exc:
+        print(f"⚠️   Could not save the Nifty 500 snapshot ({type(exc).__name__}).")
+        return None
 
 
 def _load_universe_cache() -> tuple[dict[str, str | None], str | None]:
@@ -316,10 +325,34 @@ def _load_universe_cache() -> tuple[dict[str, str | None], str | None]:
         with open(NIFTY500_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
         isins = data.get("isins") or {}
-        syms = _clean_symbols(data.get("symbols"))
+        raw = data.get("symbols")
+        if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+            return {}, None
+        syms = _clean_symbols(raw)
+        if not _is_complete(len(syms)):
+            return {}, None
         return {s: isins.get(s) for s in syms}, data.get("saved_at")
     except Exception:
         return {}, None
+
+
+def cached_nifty500_with_meta() -> tuple[list[str], dict]:
+    """Disk-only startup snapshot. The normal refresh still installs Fyers hints."""
+    rows, saved_at = _load_universe_cache()
+    meta = {
+        "index": "NIFTY 500",
+        "source": "last_good_cache" if rows else "awaiting_nse",
+        "count": len(rows),
+        "complete": bool(rows),
+        "built_at": saved_at,
+        "list_saved_at": saved_at,
+        "sources_tried": [],
+        "error": None if rows else "Waiting for the first Nifty 500 refresh.",
+    }
+    with _meta_lock:
+        _UNIVERSE_META.clear()
+        _UNIVERSE_META.update(meta)
+    return [_to_fyers(s) for s in rows], meta
 
 
 def _fetch_n500_rows(session: requests.Session) -> tuple[dict[str, str | None], str, list[dict], str | None]:
@@ -352,6 +385,8 @@ def _fetch_n500_rows(session: requests.Session) -> tuple[dict[str, str | None], 
     cached, cache_saved_at = _load_universe_cache()
     if cached:
         tried.append({"source": "last_good_cache", "count": len(cached)})
+        if not got:
+            return cached, "last_good_cache", tried, cache_saved_at
         got.append(("last_good_cache", cached))
     if not got:
         return {}, "none", tried, cache_saved_at
@@ -437,13 +472,15 @@ def fetch_nifty500_with_meta() -> tuple[list[str], dict]:
                             rows[sym] = extra[sym]
                     if sum(1 for v in rows.values() if v) >= 0.9 * len(rows):
                         break
-        if complete and source != "last_good_cache":
-            _save_universe_cache(rows, source)
         n500_set = set(n500)
         n50_in = [s for s in n50 if s in n500_set]
         n50_set = set(n50_in)
         remainder = [s for s in n500 if s not in n50_set]
         ordered = n50_in + remainder
+        # Preserve scan order across restarts. A fallback must not make
+        # yesterday's membership look like a fresh list from NSE.
+        if complete and "last_good_cache" not in source:
+            cache_saved_at = _save_universe_cache({s: rows[s] for s in ordered}, source)
         meta.update({
             "source": source,
             "count": len(ordered),
