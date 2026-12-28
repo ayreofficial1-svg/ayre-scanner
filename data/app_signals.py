@@ -140,7 +140,7 @@ def _without_publication_fields(fields: dict) -> dict:
 def _normalize_signal(entry: dict) -> dict:
     active = bool(entry.get("active", entry.get("enabled", True)))
     return {
-        **entry,
+        **{key: value for key, value in entry.items() if key != "image_url"},
         "symbol": str(entry.get("symbol") or "").strip().upper(),
         "rationale": str(entry.get("rationale") or "").strip(),
         "active": active,
@@ -150,7 +150,6 @@ def _normalize_signal(entry: dict) -> dict:
         "pinned": bool(entry.get("pinned", False)),
         "display_order": int(entry.get("display_order") or 0),
         "category": (entry.get("category") or "").strip() or None,
-        "image_url": (entry.get("image_url") or "").strip() or None,
         "start_at": (entry.get("start_at") or "").strip() or None,
         "end_at": (entry.get("end_at") or "").strip() or None,
         "tags": entry.get("tags") if isinstance(entry.get("tags"), list) else [],

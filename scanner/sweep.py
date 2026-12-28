@@ -416,7 +416,6 @@ class SweepOutcome:
         self.signals: list[dict] = []
         self.watchlist_items: list[dict] = []
         self.fetch_report: dict = {}
-        self.universe_stats: dict = {}
         self.calls = 0
         self.duration = 0.0
         self.rate_limited = False
@@ -476,7 +475,7 @@ def run_sweep(fyers, symbols: list[str], *, publish: bool, cancel=None) -> Sweep
             out.ok, out.why = False, f"could not read watchlist/alert log ({exc})"
             return out
 
-    signals, wl_items, fetch_report, universe_stats = run_scan(
+    signals, wl_items, fetch_report = run_scan(
         fyers=fyers, symbols=symbols, interval="D",
         watchlist=watchlist, alert_log=alert_log,
         progress=None, cancel=cancel,
@@ -491,7 +490,7 @@ def run_sweep(fyers, symbols: list[str], *, publish: bool, cancel=None) -> Sweep
         RUNTIME.rows, RUNTIME.row_at, RUNTIME.rows_at = dict(q.rows), new_at, now_m
 
     out.signals, out.watchlist_items = signals, wl_items
-    out.fetch_report, out.universe_stats = fetch_report, universe_stats
+    out.fetch_report = fetch_report
     out.duration = time.time() - t0
     out.quote_rows = q.rows
     return out

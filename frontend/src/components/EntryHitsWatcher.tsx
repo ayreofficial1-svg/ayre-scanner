@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { EntryHitsResponse } from '../types'
+import type { EntryHit } from '../types'
 import {
   beep, claimHits, readSound, startKeepAlive, startTicker, stopKeepAlive,
   unlockAudio, unlockOnInteraction, writeSound,
@@ -22,6 +22,7 @@ import {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const POLL_MS = 12000
+type HitSummary = { hits: Pick<EntryHit, 'id' | 'status'>[] }
 const BASE_TITLE = typeof document !== 'undefined' ? document.title : ''
 
 export default function EntryHitsWatcher({ onOpen }: { onOpen: () => void }) {
@@ -51,10 +52,12 @@ export default function EntryHitsWatcher({ onOpen }: { onOpen: () => void }) {
   const load = useCallback(async () => {
     if (loading.current) return
     loading.current = true
+    const request = new AbortController()
+    const timeout = window.setTimeout(() => request.abort(), POLL_MS)
     try {
-      const res = await fetch('/api/entries/hits?days=1')
+      const res = await fetch('/api/entries/hits?days=1&summary=1', { signal: request.signal })
       if (!res.ok) return
-      const body = await res.json().catch(() => null) as EntryHitsResponse | null
+      const body = await res.json().catch(() => null) as HitSummary | null
       if (!body || !Array.isArray(body.hits)) return
       setNewCount(body.hits.filter(h => h.status === 'new').length)
 
@@ -72,7 +75,10 @@ export default function EntryHitsWatcher({ onOpen }: { onOpen: () => void }) {
         }
       }
     } catch { /* the next poll tries again */ }
-    finally { loading.current = false }
+    finally {
+      window.clearTimeout(timeout)
+      loading.current = false
+    }
   }, [])
 
   useEffect(() => {

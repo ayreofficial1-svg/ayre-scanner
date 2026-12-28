@@ -64,7 +64,6 @@ export interface SignalPick {
   pinned?: boolean
   display_order?: number
   category?: string | null
-  image_url?: string | null
   start_at?: string | null
   end_at?: string | null
   tags?: string[]
@@ -171,45 +170,6 @@ export interface ExitCall {
 export interface StockDirectoryEntry {
   symbol: string
   name: string
-}
-
-export interface LearnArticle {
-  id: string
-  title: string
-  body: string
-  category?: string | null
-  published: boolean
-  enabled?: boolean
-  featured?: boolean
-  pinned?: boolean
-  display_order?: number
-  image_url?: string | null
-  icon?: string | null
-  tone?: string | null
-  start_at?: string | null
-  end_at?: string | null
-  tags?: string[]
-  created_at: string
-  updated_at: string
-}
-
-export interface InsightContent {
-  id: string
-  title: string
-  body: string
-  category?: string | null
-  enabled: boolean
-  featured?: boolean
-  pinned?: boolean
-  display_order?: number
-  image_url?: string | null
-  icon?: string | null
-  tone?: string | null
-  start_at?: string | null
-  end_at?: string | null
-  tags?: string[]
-  created_at: string
-  updated_at: string
 }
 
 // Exactly two spellings, matching data/app_weekly_report.py's VALID_OUTCOMES

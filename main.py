@@ -99,10 +99,10 @@ from data.app_devices import (
 )
 from data.app_exits import load_exits, add_exit, delete_exit
 from alerts import push as push_alerts
-from data.app_learn import load_articles, add_article, update_article, delete_article, get_article
-from data.app_insights import load_insights, add_insight, update_insight, delete_insight
-from data.app_weekly_report import load_reports, add_report, update_report, delete_report
-from data.universe_stats import load_universe_stats, save_universe_stats
+from data.app_weekly_report import (
+    load_reports, add_report, update_report, delete_report,
+    mobile_reports, remember_mobile_etag,
+)
 from data.backtest_store import (
     load_backtest_state, save_backtest_state, now_iso as _bt_now_iso, VALID_FILTERS as _BT_FILTERS,
 )
@@ -112,7 +112,6 @@ from data.scan_store import (
 )
 from utils.scan_control import ScanCancelled, FyersAuthError
 from data.market_close import load_close_snapshot
-from data import app_uploads
 from config.persistence import StoreReadError
 from data.app_signals import SignalChanged
 from config.settings import APP_REQUIRE_VERIFIED_EMAIL
@@ -173,11 +172,7 @@ _state = {
     "error"           : None,
     "next_scan_time"  : None, # ISO timestamp of next scheduled boundary
     "next_passive_check_time": None,
-    # Insights (spec §2): {bare_symbol: {atr_pct, macd_bullish, volume_surge,
-    # close}}, captured as a free byproduct of run_scan(); loaded from disk
-    # at startup, refreshed every scan.
-    "universe_stats"        : {},
-    "universe_stats_as_of"  : None,
+    "results_revision": 0,
     # §3: set in _do_scan()'s and _run_backtest_job()'s finally blocks —
     # timestamp of the last time a scan/rescan/backtest finished, used by
     # _fyers_busy_for_extras() to keep new extras off Fyers for a short
@@ -496,7 +491,7 @@ _APP_ACCOUNT_RULES = {
 # Users must be able to opt out or remove their account before verifying.
 _UNVERIFIED_OK = {"/api/account/delete", "/api/devices/unregister", "/api/app/me"}
 _VERIFIED_CONTENT = {"/api/signals", "/api/devices/register"}
-_REVALIDATE = {"/api/learn", "/api/insights", "/api/weekly-report", "/api/compliance"}
+_REVALIDATE = {"/api/weekly-report", "/api/compliance"}
 
 # Website login throttle (in-memory, per client IP). Website only.
 _LOGIN_WINDOW_SECONDS = 15 * 60
@@ -604,9 +599,6 @@ def _is_admin() -> bool:
 # listed here is admin-only (cookie session) by default.
 _APP_READABLE_RULES = {
     "/api/signals",
-    "/api/learn",
-    "/api/learn/<string:article_id>",
-    "/api/insights",
     "/api/weekly-report",
     "/api/compliance",
     "/api/app/me",
@@ -657,10 +649,7 @@ def _require_authentication():
 
     rule = request.url_rule.rule if request.url_rule else ""
     account = rule in _APP_ACCOUNT_RULES
-    if rule == "/api/uploads":
-        request.max_content_length = app_uploads.MAX_REQUEST_BYTES
-        request.max_form_parts = 4
-    elif account:
+    if account:
         request.max_content_length = 16 * 1024
     if request.content_length is not None and request.content_length > request.max_content_length:
         return _payload_too_large(None)
@@ -709,11 +698,13 @@ def _private_api_responses(response):
     if not request.path.startswith("/api/"):
         return response
     if (getattr(g, "app_user", None) and request.method in {"GET", "HEAD"}
-            and request.path in _REVALIDATE and response.status_code == 200):
+            and request.path in _REVALIDATE and response.status_code in (200, 304)):
         # Compute only after auth, publication windows and filtering. Never
         # allow a shared cache, or a 304 in place of an access denial.
         response.headers["Cache-Control"] = "private, no-cache"
         response.vary.update(("Authorization", "Cookie", "X-Firebase-AppCheck"))
+        if response.status_code == 304:
+            return response
         response.add_etag()
         return response.make_conditional(request)
     response.headers["Cache-Control"] = "no-store"
@@ -832,7 +823,18 @@ def api_scan_progress():
     (utils/scan_progress.py). Pure memory read — never touches Fyers — so the
     website can poll it every second while a scan runs.
     """
+    # The admin dashboard can skip the large snapshots when only progress
+    # changed. Include status changes that don't produce a new scan result.
+    scan_version = repr((
+        _start_time, _state["results_revision"], _state["scan_time"],
+        _state["scanning"], _state.get("scan_waiting"),
+        _state.get("notice"), _state.get("error"),
+    ))
+    with _backtest_lock:
+        backtest_revision = int(_backtest_state.get("revision") or 0)
     resp = jsonify({
+        "scan_version": scan_version,
+        "backtest_revision": backtest_revision,
         "live"    : LIVE_PROGRESS.snapshot(),
         "backtest": BACKTEST_PROGRESS.snapshot(),
     })
@@ -1592,6 +1594,11 @@ def api_entries_hits():
     except ValueError:
         days = 1
 
+    # The header only needs IDs and status to sound alerts and count new hits.
+    # Avoid copying the sweep, loading signals and enriching every hit on each tick.
+    if request.args.get("summary") == "1":
+        return jsonify({"hits": entry_hits.hit_summary(days)})
+
     signals = {s["id"]: s for s in load_signals()}
     with _sweep.lock:
         rows = dict(_sweep.rows)
@@ -1951,7 +1958,6 @@ def _content_fields(payload: dict) -> dict:
         "pinned",
         "display_order",
         "category",
-        "image_url",
         "icon",
         "tone",
         "start_at",
@@ -1974,11 +1980,8 @@ def _content_fields(payload: dict) -> dict:
 
 def _signal_price_fields(payload: dict) -> tuple[dict, str | None]:
     """
-    Signals-only numeric fields (entry/exit/stop-loss) — kept separate from
-    _content_fields' generic whitelist since no other admin-curated resource
-    (learn/insights) has these. All three are optional; a value that IS
-    supplied but isn't numeric rejects the save with an error message rather
-    than silently dropping it.
+    Validate optional signal prices and ranges separately from shared content
+    fields. Reject the save if a supplied price is not numeric.
     """
     fields: dict = {}
     for key in ("entry_price", "exit_price", "stop_loss", "entry_low", "entry_high", "exit_low", "exit_high"):
@@ -2177,18 +2180,6 @@ def api_ranges_exit():
         "tick": suggestion["tick"],
         "exit": suggestion["exit"],
     })
-
-
-@app.route("/api/uploads", methods=["POST"])
-def api_upload_asset():
-    if not _is_admin():
-        return jsonify({"error": "Admin access required"}), 403
-    return app_uploads.upload_response()
-
-
-@app.get("/uploads/<path:filename>")
-def serve_uploaded_asset(filename):
-    return app_uploads.serve_asset(filename)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2466,7 +2457,8 @@ def _set_signal_publication(signal_id: str, publish: bool):
     Shared body of the publish / unpublish endpoints. Admin cookie session
     only (app tokens are refused by the global auth gate for non-GET calls and
     by _is_admin() here). Requires {"confirm": true} so a stray call cannot
-    change what app users see. Sends NO notification.
+    change what app users see. Only a new publication with notify=true
+    requests a phone alert, after the published state is committed.
     """
     if not _is_admin():
         return jsonify({"error": "Admin access required"}), 403
@@ -2509,7 +2501,7 @@ def _manual_signal_notification(signal: dict, kind: str, payload: dict) -> dict:
     """
     Send the "new signal" (kind="new") or "update" (kind="update") notification
     for a Published signal through the shared manual-send guard.
-    Returns {"ok": True, "audience": N} or {"ok": False, "error", "code"}.
+    Returns a queue receipt with the audience and audit ID, or a refusal.
     Only called from admin endpoints.
     """
     admin = session.get("username")
@@ -2524,7 +2516,8 @@ def _manual_signal_notification(signal: dict, kind: str, payload: dict) -> dict:
         return {"ok": False, "code": refused.code, "error": refused.message,
                 "status": refused.status}
     set_notification_state(signal["id"], kind, sent=signal)
-    return {"ok": True, "audience": result["audience"], "kind": kind}
+    return {"ok": True, "queued": True, "audit_id": result["audit_id"],
+            "audience": result["audience"], "kind": kind}
 
 
 def push_is_live_signal(signal: dict) -> bool:
@@ -2584,7 +2577,7 @@ def api_signals_notify(signal_id: str):
 
 @app.route("/api/signals/<string:signal_id>/publish", methods=["POST"])
 def api_signals_publish(signal_id: str):
-    """Website-only. Draft -> visible in the app. Body: {"confirm": true}. No notification."""
+    """Admin publication requires confirm=true. Only notify=true also requests a push."""
     return _set_signal_publication(signal_id, True)
 
 
@@ -2702,7 +2695,7 @@ def api_exits_delete(exit_id: str):
 # ─────────────────────────────────────────────────────────────────────────────
 
 # The fields whose change makes an already-announced pick worth a second
-# notification. Notes, ordering, pinning, images and the like are housekeeping,
+# notification. Notes, ordering, pinning and the like are housekeeping,
 # not a change to the pick itself.
 #
 # NOTE (Phase 3): nothing in the backend sends a signal notification
@@ -2844,7 +2837,7 @@ def api_push_send():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Consumer app: analyst insight notes (GET /api/insights, see below)
+# Consumer app: registration details
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -2865,137 +2858,6 @@ def api_compliance():
     })
 
 
-@app.route("/api/insights", methods=["GET"])
-def api_insights_list():
-    include_hidden = request.args.get("all") == "1" and _is_admin()
-    return jsonify({"insights": load_insights(visible_only=not include_hidden)})
-
-
-@app.route("/api/insights", methods=["POST"])
-def api_insights_save():
-    if not _is_admin():
-        return jsonify({"error": "Admin access required"}), 403
-    payload = request.get_json(silent=True) or {}
-    insight_id = payload.get("id")
-    title = str(payload.get("title") or "").strip()
-    body = str(payload.get("body") or "").strip()
-    if not title or not body:
-        return jsonify({"error": "title and body are required"}), 400
-    fields = {"title": title, "body": body, **_content_fields(payload)}
-    if insight_id:
-        entry = update_insight(str(insight_id), **fields)
-        if entry is None:
-            return jsonify({"error": "Insight not found"}), 404
-        return jsonify({"insight": entry})
-    return jsonify({"insight": add_insight(**fields)}), 201
-
-
-@app.route("/api/insights/<string:insight_id>", methods=["DELETE"])
-def api_insights_delete(insight_id: str):
-    if not _is_admin():
-        return jsonify({"error": "Admin access required"}), 403
-    removed = delete_insight(insight_id)
-    if not removed:
-        return jsonify({"error": "Insight not found"}), 404
-    return jsonify({"deleted": True, "id": insight_id})
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Consumer app: Learn tab (educational articles)
-# ─────────────────────────────────────────────────────────────────────────────
-
-@app.route("/api/learn", methods=["GET"])
-def api_learn_list():
-    """
-    Flat list of published learn articles, newest first. Drafts
-    (published=false) are excluded — this is what the consumer app reads.
-
-    Response shape
-    ──────────────
-    {
-        "articles": [
-            { "id": "a1c2...", "title": "...", "body": "...",
-              "category": null, "published": true,
-              "created_at": "...", "updated_at": "..." },
-            ...
-        ]
-    }
-    """
-    include_hidden = request.args.get("all") == "1" and _is_admin()
-    return jsonify({"articles": load_articles(published_only=not include_hidden)})
-
-
-@app.route("/api/learn/<string:article_id>", methods=["GET"])
-def api_learn_get(article_id: str):
-    """
-    Full body of a single published article. 404s for unknown ids and for
-    drafts (published=false) — same visibility rule as the list endpoint.
-
-    Response shape
-    ──────────────
-    { "article": { "id": "...", "title": "...", "body": "...", ... } }
-    """
-    article = get_article(article_id, published_only=True)
-    if article is None:
-        return jsonify({"error": "Article not found"}), 404
-    return jsonify({"article": article})
-
-
-@app.route("/api/learn", methods=["POST"])
-def api_learn_add():
-    """
-    Website-only. Body: {"title": "...", "body": "...", "category": "...",
-    "published": true}. "published" defaults to true if omitted. Pass "id"
-    in the body to edit an existing article instead of creating one.
-    """
-    if not _is_admin():
-        return jsonify({"error": "Admin access required"}), 403
-
-    payload = request.get_json(silent=True) or {}
-    article_id = payload.get("id")
-    title      = payload.get("title")
-    body       = payload.get("body")
-    category   = payload.get("category")
-    published  = payload.get("published")
-
-    if article_id:
-        updated = update_article(
-            str(article_id),
-            title,
-            body,
-            category,
-            published,
-            **_content_fields(payload),
-        )
-        if updated is None:
-            return jsonify({"error": "Article not found"}), 404
-        return jsonify({"article": updated})
-
-    title = str(title or "").strip()
-    body  = str(body or "").strip()
-    if not title or not body:
-        return jsonify({"error": "title and body are required"}), 400
-
-    entry = add_article(
-        title=title,
-        body=body,
-        category=category,
-        published=True if published is None else bool(published),
-        **_content_fields(payload),
-    )
-    return jsonify({"article": entry}), 201
-
-
-@app.route("/api/learn/<string:article_id>", methods=["DELETE"])
-def api_learn_delete(article_id: str):
-    if not _is_admin():
-        return jsonify({"error": "Admin access required"}), 403
-    removed = delete_article(article_id)
-    if not removed:
-        return jsonify({"error": "Article not found"}), 404
-    return jsonify({"deleted": True, "id": article_id})
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Consumer app: Weekly Report (admin-entered historical performance)
 #
@@ -3006,9 +2868,7 @@ def api_learn_delete(article_id: str):
 # the week, its stocks, their entry/exit price, and outcome by hand on the
 # website; "profit_pct" and "pnl_amount" (₹ profit/loss per share) are both
 # calculated automatically from entry_price/exit_price (POST below), never
-# typed in directly. These three routes just store and serve that, following
-# the exact same GET/POST/DELETE shape as
-# /api/learn.
+# typed in directly. These routes store and serve those reports.
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.route("/api/weekly-report", methods=["GET"])
@@ -3016,7 +2876,7 @@ def api_weekly_report_list():
     """
     List of weekly performance reports, newest week first. Hidden reports
     (enabled=false) are excluded unless ?all=1 is passed by an admin
-    session — same convention as /api/learn and /api/insights.
+    session.
 
     Response shape
     ──────────────
@@ -3041,7 +2901,17 @@ def api_weekly_report_list():
     }
     """
     include_hidden = request.args.get("all") == "1" and _is_admin()
-    return jsonify({"reports": load_reports(enabled_only=not include_hidden)})
+    if not getattr(g, "app_user", None):
+        return jsonify({"reports": load_reports(enabled_only=not include_hidden)})
+    reports, version_or_tag = mobile_reports(request.if_none_match)
+    if reports is None:
+        response = app.response_class(status=304)
+        response.set_etag(version_or_tag)
+        return response
+    response = jsonify({"reports": reports})
+    response.add_etag()
+    remember_mobile_etag(version_or_tag, response.get_etag()[0])
+    return response
 
 
 @app.route("/api/weekly-report", methods=["POST"])
@@ -3050,8 +2920,7 @@ def api_weekly_report_add():
     Website-only. Body: {"week_start": "2026-09-06", "week_end": "2026-09-12",
     "stocks": [{"symbol": "RELIANCE", "entry_price": 64.0, "exit_price": 60.0,
     "outcome": "stop_loss"}]}.
-    Pass "id" in the body to edit an existing report instead of creating one
-    (same convention /api/learn uses to distinguish create vs. update).
+    Pass "id" in the body to edit an existing report instead of creating one.
 
     The full "stocks" list replaces whatever was previously stored for that
     report on every save — simplest, and matches how
@@ -3301,7 +3170,7 @@ def _do_scan(lock_held: bool = False):
 
         for _attempt in (1, 2):
             try:
-                signals, watchlist_items, fetch_report, universe_stats = run_scan(
+                signals, watchlist_items, fetch_report = run_scan(
                     fyers     = _fyers,
                     symbols   = _symbols,
                     interval  = "D",
@@ -3351,11 +3220,7 @@ def _do_scan(lock_held: bool = False):
         if _notices:
             _state["notice"] = " ".join(_notices)
 
-        # Universe stats — internal scanner output; persisted so a restart
-        # does not lose it. No app endpoint serves it.
-        _state["universe_stats"] = universe_stats
-        saved_stats = save_universe_stats(universe_stats)
-        _state["universe_stats_as_of"] = saved_stats["as_of"]
+        _state["results_revision"] += 1
 
         # Persist the day's latest scan so a restart does not lose it.
         try:
@@ -4047,9 +3912,9 @@ def _sweep_publish(out, *, final: bool) -> None:
     _state["total_scanned"]   = fr.get("evaluated", fr["valid"])
     _state["total_attempted"] = fr["attempted"]
     _state["scan_report"]     = report
-    _state["universe_stats"]  = out.universe_stats
     _state["error"]           = None
     _state["notice"]          = notice
+    _state["results_revision"] += 1
     _state["next_scan_time"]  = _format_ist(
         datetime.datetime.now(_IST) + datetime.timedelta(seconds=_cfg.SWEEP_INTERVAL_SECONDS))
 
@@ -4067,11 +3932,6 @@ def _sweep_publish(out, *, final: bool) -> None:
             _sweep.last_saved_at = time.time()
             _sweep.last_saved_membership = membership
     if due:
-        try:
-            saved_stats = save_universe_stats(out.universe_stats)
-            _state["universe_stats_as_of"] = saved_stats["as_of"]
-        except Exception as exc:
-            print(f"⚠️   Sweep: could not save insights stats: {exc}")
         try:
             _save_scan_result("live", datetime.datetime.now(_IST).date().isoformat(), _json_safe({
                 "signals": out.signals, "watchlist_items": out.watchlist_items,
@@ -4721,12 +4581,7 @@ def start_background_services() -> bool:
         _set_universe(*cached_nifty500_with_meta())
         print("   Auth will run automatically after Yahoo/NSE confirm a trading day, before the first scan slot.")
 
-        # Restore the cached universe stats (internal scanner output, not served
-        # to the app) from disk.
-        loaded_stats = load_universe_stats()
-        _state["universe_stats"]       = loaded_stats["stats"]
-        _state["universe_stats_as_of"] = loaded_stats["as_of"]
-        _close_snapshot     = load_close_snapshot()
+        _close_snapshot = load_close_snapshot()
 
         # Restore today's latest saved scheduled scan so a restart does not blank
         # the Scanner page until the next slot.

@@ -20,8 +20,7 @@ closed, until the next session overwrites it.
 
 This module only reads and writes that JSON file. It never touches Fyers and
 never raises on read - a missing or corrupt file simply means "no snapshot
-yet". Same plain load/save-JSON pattern as data/breadth.py and
-data/universe_stats.py.
+yet".
 
 File shape
 ----------

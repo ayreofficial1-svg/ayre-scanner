@@ -13,11 +13,10 @@ import type { DraftOpenRequest } from './components/EntryHitsPanel'
 import EntryHitsWatcher from './components/EntryHitsWatcher'
 import NotificationsTab from './components/NotificationsTab'
 import type { SignalFocus } from './components/SignalsPanel'
-import LearnPanel from './components/LearnPanel'
 import WeeklyReportPanel from './components/WeeklyReportPanel'
 import DatePicker from './components/DatePicker'
 
-type View = 'scanner' | 'backtest' | 'signals' | 'notifications' | 'learn' | 'weeklyReport'
+type View = 'scanner' | 'backtest' | 'signals' | 'notifications' | 'weeklyReport'
 type AuthState = 'checking' | 'authenticated' | 'login'
 type BacktestFilter = 'all' | 'signal' | 'watchlist' | 'none' | 'no_data'
 type TradeReadyTimes = Record<string, string>
@@ -78,6 +77,11 @@ interface BacktestServerState {
   result_unchanged?: boolean
   error?:            string | null
   notice?:           string | null
+}
+
+interface DashboardProgress extends ScanProgressResponse {
+  scan_version?: string
+  backtest_revision?: number
 }
 
 const todayIso = () => new Date().toISOString().slice(0, 10)
@@ -198,7 +202,8 @@ export default function App() {
   // Live scan progress (scheduled/manual scan + backtest). Fed by
   // /api/scan/progress — an in-memory read on the server, no Fyers calls.
   const [progress, setProgress] = useState<ScanProgressResponse | null>(null)
-  const progressWasActive = useRef({ live: false, backtest: false })
+  const scanVersion = useRef<string>()
+  const refreshDashboard = useRef<() => void>(() => {})
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -232,22 +237,6 @@ export default function App() {
 
   useEffect(() => { checkAuth() }, [checkAuth])
 
-  const poll = useCallback(async () => {
-    if (auth !== 'authenticated') return
-    try {
-      const res = await fetch('/api/results')
-      if (res.status === 401) { setAuth('login'); return }
-      const data = await res.json() as ScanState
-      setState(data)
-    } catch { /* keep last state */ }
-  }, [auth])
-
-  useEffect(() => {
-    poll()
-    const id = setInterval(poll, 10_000)
-    return () => clearInterval(id)
-  }, [poll])
-
   useEffect(() => {
     setTradeReadyTimes(prev => {
       const next: TradeReadyTimes = {}
@@ -269,12 +258,12 @@ export default function App() {
 
   const stopLiveScan = async () => {
     try { await fetch('/api/scan/stop', { method: 'POST' }) } catch { /* next poll reconciles */ }
-    setTimeout(() => { pollProgress() }, 300)
+    refreshDashboard.current()
   }
 
   const stopBacktest = async () => {
     try { await fetch('/api/backtest/stop', { method: 'POST' }) } catch { /* next poll reconciles */ }
-    setTimeout(() => { pollProgress() }, 300)
+    refreshDashboard.current()
   }
 
   const triggerRescan = async () => {
@@ -282,14 +271,14 @@ export default function App() {
     if (!res.ok) {
       const data = await res.json().catch(() => ({})) as { message?: string; status?: string }
       // Surface the rejection reason (e.g. market closed) in the error bar.
+      scanVersion.current = undefined
       setState(prev => ({
         ...prev,
         error: data.message ?? `Rescan rejected (${res.status})`,
       }))
       return
     }
-    poll()
-    setTimeout(() => { pollProgress() }, 400)
+    refreshDashboard.current()
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -297,8 +286,8 @@ export default function App() {
   //
   // The server holds ONE backtest state for every user (selected date, filter,
   // running job, last completed result) and persists it to disk. The page
-  // simply mirrors it: load on login / refresh, then poll cheaply
-  // (?since=<revision>) so other people's runs and changes show up here.
+  // mirrors it when the Backtest view is open. Compare the revision in
+  // /api/scan/progress before asking for the shared settings or results.
   // Nothing in this flow calls Fyers.
   // ─────────────────────────────────────────────────────────────────────────
   const btRevision  = useRef(-1)
@@ -308,7 +297,7 @@ export default function App() {
     btRevision.current = data.revision
     if (data.selected_date) setBacktestDate(data.selected_date)
     if (data.filter)        setBacktestFilter(data.filter)
-    if (data.result?.job_id) btResultJob.current = String(data.result.job_id)
+    if (!data.result_unchanged) btResultJob.current = data.result?.job_id ? String(data.result.job_id) : null
 
     setBacktest(prev => {
       const result: ScanState | null = data.result_unchanged
@@ -344,70 +333,88 @@ export default function App() {
     })
   }, [])
 
-  const syncBacktest = useCallback(async () => {
-    if (auth !== 'authenticated') return
-    try {
-      const qs = new URLSearchParams()
-      if (btRevision.current >= 0) qs.set('since', String(btRevision.current))
-      if (btResultJob.current)     qs.set('result_job', btResultJob.current)
-      const res = await fetch(`/api/backtest/state?${qs.toString()}`)
-      if (res.status === 401) { setAuth('login'); return }
-      const data = await readJsonResponse(res) as BacktestServerState | null
-      if (!res.ok || !data) return
-      if (data.unchanged) return
-      applyBacktestServerState(data)
-    } catch {
-      // Keep whatever is on screen; if the very first load failed, stop the spinner.
-      if (btRevision.current < 0) {
-        setBacktest(prev => (
-          prev.state.scanning && !prev.loading
-            ? { ...prev, state: { ...prev.state, scanning: false } }
-            : prev
-        ))
+  // Only the visible Scanner or Backtest needs progress. EntryHitsWatcher
+  // independently monitors alerts even while this page is in the background.
+  useEffect(() => {
+    if (auth !== 'authenticated') {
+      scanVersion.current = undefined
+      btRevision.current = -1
+      btResultJob.current = null
+      setState(DEFAULT_STATE)
+      setBacktest(DEFAULT_BACKTEST_UI)
+      setProgress(null)
+      return
+    }
+    if (view !== 'scanner' && view !== 'backtest') return
+
+    let timer = 0
+    let pending: AbortController | null = null
+    function cancel() {
+      window.clearTimeout(timer)
+      pending?.abort()
+      pending = null
+    }
+
+    async function refresh() {
+      cancel()
+      if (document.hidden) return
+      const request = new AbortController()
+      pending = request
+      const timeout = window.setTimeout(() => request.abort(), 15_000)
+      let delay = 10_000
+      async function read(url: string) {
+        const res = await fetch(url, { cache: 'no-store', signal: request.signal })
+        if (!request.signal.aborted && res.status === 401) setAuth('login')
+        if (!res.ok) throw new Error(String(res.status))
+        return res.json()
+      }
+      try {
+        const data = await read('/api/scan/progress') as DashboardProgress
+        if (request.signal.aborted) return
+        setProgress(data)
+        if (data.live.active || data.backtest.active) delay = 1_000
+        // Remember versions only after receiving their respective payloads.
+        // With an older server the missing fields fall back to a normal fetch.
+        if (view === 'scanner') {
+          if (data.scan_version != null && data.scan_version === scanVersion.current) return
+          const results = await read('/api/results') as ScanState
+          if (request.signal.aborted) return
+          if (results.scanning || results.scan_waiting) delay = 1_000
+          setState(results)
+          scanVersion.current = data.scan_version
+        } else if (data.backtest_revision !== btRevision.current) {
+          const qs = new URLSearchParams()
+          if (btRevision.current >= 0) qs.set('since', String(btRevision.current))
+          if (btResultJob.current) qs.set('result_job', btResultJob.current)
+          const next = await read('/api/backtest/state?' + qs) as BacktestServerState
+          if (next.running) delay = 1_000
+          if (!request.signal.aborted && !next.unchanged) applyBacktestServerState(next)
+        }
+      } catch {
+        // Keep the last good result. End the first-load spinner on errors.
+        if (pending === request && view === 'backtest' && btRevision.current < 0) {
+          setBacktest(prev => prev.loading ? prev : { ...prev, state: { ...prev.state, scanning: false } })
+        }
+      } finally {
+        window.clearTimeout(timeout)
+        if (pending === request) {
+          pending = null
+          timer = window.setTimeout(refresh, delay)
+        }
       }
     }
-  }, [auth, applyBacktestServerState])
 
-  // Load on login/refresh, then poll: fast while a backtest is running, slow otherwise.
-  const backtestRunning = backtest.loading
-  useEffect(() => {
-    if (auth !== 'authenticated') return
-    syncBacktest()
-    const id = setInterval(syncBacktest, backtestRunning ? 3_000 : 10_000)
-    return () => clearInterval(id)
-  }, [auth, syncBacktest, backtestRunning])
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // Live scan progress.
-  //
-  // Polled every second while a scan/backtest is running and every few seconds
-  // otherwise (so scheduled scans that start on their own are noticed within a
-  // moment). When a run finishes, the real results are fetched immediately
-  // rather than waiting for the slower regular polls.
-  // ─────────────────────────────────────────────────────────────────────────
-  const pollProgress = useCallback(async () => {
-    if (auth !== 'authenticated') return
-    try {
-      const res = await fetch('/api/scan/progress', { cache: 'no-store' })
-      if (res.status === 401) { setAuth('login'); return }
-      if (!res.ok) return
-      const data = await res.json() as ScanProgressResponse
-      setProgress(data)
-
-      const was = progressWasActive.current
-      progressWasActive.current = { live: data.live.active, backtest: data.backtest.active }
-      if (was.live && !data.live.active)         poll()
-      if (was.backtest && !data.backtest.active) syncBacktest()
-    } catch { /* keep last progress */ }
-  }, [auth, poll, syncBacktest])
-
-  const anyScanActive = !!(progress?.live.active || progress?.backtest.active)
-  useEffect(() => {
-    if (auth !== 'authenticated') return
-    pollProgress()
-    const id = setInterval(pollProgress, anyScanActive ? 1_000 : 3_000)
-    return () => clearInterval(id)
-  }, [auth, pollProgress, anyScanActive])
+    refreshDashboard.current = refresh
+    document.addEventListener('visibilitychange', refresh)
+    window.addEventListener('online', refresh)
+    refresh()
+    return () => {
+      cancel()
+      refreshDashboard.current = () => {}
+      document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('online', refresh)
+    }
+  }, [auth, view, applyBacktestServerState])
 
   // Explicit, shared changes to the page state (persisted on the server).
   const saveBacktestSetting = async (patch: { date?: string; filter?: BacktestFilter }) => {
@@ -425,12 +432,12 @@ export default function App() {
     setBacktestDate(value)
     // '' = mid-edit, don't persist. After saving, re-sync so a previously saved
     // result for that date appears straight away (no scan, no Fyers calls).
-    if (value) saveBacktestSetting({ date: value }).then(() => syncBacktest())
+    if (value) saveBacktestSetting({ date: value }).then(() => refreshDashboard.current())
   }
 
   const changeBacktestFilter = (value: BacktestFilter) => {
     setBacktestFilter(value)
-    saveBacktestSetting({ filter: value })
+    saveBacktestSetting({ filter: value }).then(() => refreshDashboard.current())
   }
 
   // force=false: reuse a saved result for this date if one exists.
@@ -452,6 +459,7 @@ export default function App() {
         // 409 = someone else's backtest is already running: join it instead.
         if (res.status === 409 && data?.state) {
           applyBacktestServerState(data.state as BacktestServerState)
+          refreshDashboard.current()
           return
         }
         throw new Error(data?.error ?? 'Backtest failed')
@@ -460,7 +468,7 @@ export default function App() {
       // A saved result was loaded server-side: just show it, nothing is running.
       if (data?.cached) {
         setBacktestFilter('all')
-        syncBacktest()
+        refreshDashboard.current()
         return
       }
 
@@ -478,7 +486,7 @@ export default function App() {
         },
       }))
       setBacktestFilter('all')
-      syncBacktest()
+      refreshDashboard.current()
     } catch (error) {
       setBacktest(prev => ({
         ...prev,
@@ -506,7 +514,6 @@ export default function App() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Login failed')
       setAuth('authenticated')
-      poll()
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : 'Login failed')
     }
@@ -555,8 +562,7 @@ export default function App() {
   const backtestLoading = backtest.loading || !!progress?.backtest.active
 
   // A scan counts as running if either the page state or the live progress
-  // tracker says so — so scheduled scans that start on their own show up
-  // within a second instead of waiting for the next results poll.
+  // tracker says so. This includes scheduled scans started by the server.
   const activeProgress = view === 'backtest' ? progress?.backtest ?? null : progress?.live ?? null
   const scanning = activeState.scanning || !!activeProgress?.active
 
@@ -595,7 +601,6 @@ export default function App() {
             <button className={view === 'backtest'  ? 'active' : ''} onClick={() => setView('backtest')}>Backtest</button>
             <button className={view === 'signals'   ? 'active' : ''} onClick={() => setView('signals')}>Signals</button>
             <button className={view === 'notifications' ? 'active' : ''} onClick={() => setView('notifications')}>Notifications</button>
-            <button className={view === 'learn'     ? 'active' : ''} onClick={() => setView('learn')}>Learn</button>
             <button className={view === 'weeklyReport' ? 'active' : ''} onClick={() => setView('weeklyReport')}>Weekly Report</button>
           </nav>
 
@@ -611,7 +616,6 @@ export default function App() {
         {view === 'notifications' && (
           <NotificationsTab focus={signalFocus} onFocusDone={() => setSignalFocus(null)} />
         )}
-        {view === 'learn' && <LearnPanel />}
         {view === 'weeklyReport' && <WeeklyReportPanel />}
 
         {view === 'backtest' && (

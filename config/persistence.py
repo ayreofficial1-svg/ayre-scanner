@@ -147,18 +147,23 @@ class ContentStore:
                 return fn(*args, **kwargs)
         return locked
 
+    @staticmethod
+    def file_version(path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StoreReadError(path) from exc
+        return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
     def load(self, path, normalize, order, *, reverse=False, visible=None) -> list[dict]:
         with self._lock:
-            try:
-                info = os.stat(path)
-            except FileNotFoundError:
+            version = self.file_version(path)
+            if version is None:
                 self._version = None
                 self._rows = []
                 return []
-            except OSError as exc:
-                raise StoreReadError(path) from exc
-
-            version = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
             if version != self._version:
                 try:
                     with open(path, encoding="utf-8") as f:

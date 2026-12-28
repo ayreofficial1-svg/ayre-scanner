@@ -106,8 +106,19 @@ def mutate(fn) -> bool:
 
 
 # ── Reads (all return copies) ────────────────────────────────────────────────
+def _cutoff(days: int) -> str:
+    return (datetime.datetime.now(_IST).date() - datetime.timedelta(days=max(0, days - 1))).isoformat()
+
+
+def hit_summary(days: int = 1) -> list[dict]:
+    cutoff = _cutoff(days)
+    with _lock:
+        return [{"id": h.get("id"), "status": h.get("status")}
+                for h in _get()["hits"] if str(h.get("day", "")) >= cutoff]
+
+
 def hits(days: int = 1) -> list[dict]:
-    cutoff = (datetime.datetime.now(_IST).date() - datetime.timedelta(days=max(0, days - 1))).isoformat()
+    cutoff = _cutoff(days)
     with _lock:
         return [dict(h) for h in _get()["hits"] if str(h.get("day", "")) >= cutoff]
 

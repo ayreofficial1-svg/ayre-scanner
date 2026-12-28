@@ -239,12 +239,8 @@ def evaluate(
     """
     Evaluate one symbol against the scanner conditions.
 
-    `df_ind` lets a caller that has already run `compute_indicators(df)`
-    (e.g. `run_scan()`'s main loop, which needs the indicators for its own
-    universe-stats capture anyway) pass it in and avoid computing it twice.
-    Every other call site omits it, so `df_ind is None` and this function
-    computes it exactly as it always has — behavior for those callers is
-    100% unchanged.
+    Pass `df_ind` to reuse indicators already computed for these candles.
+    When omitted, evaluation computes indicators on a copy of the input.
     """
     if len(df) < MIN_BARS:
         return _NONE

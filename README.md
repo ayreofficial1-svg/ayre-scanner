@@ -1,11 +1,7 @@
-> **Status after compliance removal (2026-10-17).** App tokens may only read `/api/signals`,
-> `/api/learn`, `/api/learn/<id>`, `/api/insights`, `/api/weekly-report`, `/api/compliance` and
-> `/api/app/me`. The `/api/market*`, `/api/sentiment`, `/api/breadth/full` and
-> `/api/insights/{volatility,momentum,volume-surge}` endpoints, and the breadth, market-poller and
-> close-snapshot jobs that fed them, have been removed. The app feed of `/api/signals` is an
-> allow-list of analyst-typed fields. "Entry reached" publishing is held (`APP_ENTRY_REACHED_ENABLED`,
-> default off). Production must set `SCANNER_ADMIN_USERS`. Endpoint tables below that list removed
-> routes are historical.
+> The mobile app reads published recommendations, weekly reports and compliance
+> details. Lessons ship with the app. The server filters recommendations to
+> analyst-entered fields and checks visibility on every read. Production must
+> set `SCANNER_ADMIN_USERS`. Entry alerts remain off by default.
 
 # Nifty 500 Swing Scanner — Fyers API
 
@@ -136,7 +132,7 @@ All signals are logged to `logs/signal_log.json` for 5-year SEBI record-keeping 
 - **Mobile app users** — Firebase Authentication (email/password). The app sends `Authorization: Bearer <Firebase ID token>`; the backend verifies it with the Firebase Admin SDK (`auth/app_auth.py`, shared credentials in `auth/firebase_app.py`, same `FIREBASE_SERVICE_ACCOUNT_*` variables as push).
   - App tokens may only call the read-only GETs listed in `_APP_READABLE_RULES` in `main.py` (plus `GET /api/app/me`). Everything else is admin-only by default (403 `forbidden`).
   - Error codes: 401 `app_auth_required` / `app_token_invalid` / `app_token_expired`; 403 `forbidden` / `email_not_verified`; 503 `auth_unavailable` (Firebase not configured — fails closed).
-  - Verified email is required for recommendations and device registration by default. Learn, insights, reports and compliance remain available to signed-in users. See [mobile rollout](MOBILE_ROLLOUT.md) for stricter and compatibility settings.
+  - Verified email is required for recommendations and device registration by default. Weekly reports and compliance remain available to signed-in users. See [mobile rollout](MOBILE_ROLLOUT.md) for stricter and compatibility settings.
   - **No anonymous access.** `AUTH_REQUIRED` is retired and ignored (delete it from Railway). Anonymous `/api/*` calls always get 401 `app_auth_required`.
   - `POST /api/devices/register` and `/unregister` need a valid app token (an admin cookie does not satisfy them). The Firebase `uid` is stored on the device record; an account cannot unregister another account's token.
   - Website login (`/api/auth/login`) is throttled: 10 failed attempts per IP per 15 min → 429 (in-memory, resets on restart).
@@ -144,17 +140,21 @@ All signals are logged to `logs/signal_log.json` for 5-year SEBI record-keeping 
 
 ## Persistent storage (optional Railway Volume)
 
-The Railway Volume can hold `uploads/`, `nifty500_universe.json` and these small files, among others: `app_signals.json`, `app_learn.json`, `app_insights.json`, `app_weekly_report.json`, `app_exits.json`, `app_devices.json`, `watchlist.json`, `alert_log.json`.
+The Railway Volume can hold `nifty500_universe.json` and these small files, among others: `app_signals.json`, `app_weekly_report.json`, `app_exits.json`, `app_devices.json`, `watchlist.json`, `alert_log.json`.
 
 - Directory is taken from `PERSISTENT_DATA_DIR`, else Railway's automatic `RAILWAY_VOLUME_MOUNT_PATH`. With neither set, files stay at their old relative paths (unchanged behaviour). If the directory is not writable, the backend logs a warning and falls back to local disk.
 - First start on an empty volume: existing local copies of those files are copied in once (never overwriting what is already on the volume).
-- Uploaded images have their own migration procedure. Preserve existing images before replacing an old deployment. See [mobile rollout](MOBILE_ROLLOUT.md).
+- Learn lessons ship with the Flutter app. Publish lesson updates with an app release. The admin site no longer publishes lessons or accepts images.
 - Scan results, logs and the Fyers token remain local.
 - Code: `config/persistence.py`; paths wired in `config/settings.py`.
 
 ## Live entry detection and the publication workflow
 
-**Nothing reaches app users automatically.** The system may *detect* things by itself and show them to the admin on the website; only an explicit, confirmed admin action publishes anything to the app or sends a phone notification.
+The publish dialog selects **Also send a phone notification** by default. Clear it to publish silently. The server saves the publication first. A refused notification leaves the publication in place. A queued notification means the server accepted the send request. Each phone's settings and connectivity affect delivery.
+
+The visible Scanner or Backtest page checks progress every ten seconds while idle and every second during a scan. It requests the larger snapshot only when its version changes. Hidden pages pause these checks. The header checks entry IDs and statuses separately every 12 seconds so background alerts keep working.
+
+**Publication requires confirmation.** The system may *detect* things by itself and show them to the admin on the website; only an explicit, confirmed admin action publishes anything to the app or sends a phone notification.
 
 ### Two sides with a wall between them
 

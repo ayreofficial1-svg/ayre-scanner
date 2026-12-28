@@ -154,7 +154,7 @@ WATCHLIST_TTL_DAYS = 5
 # content, exit calls, push-device list) live on the Railway Volume when
 # PERSISTENT_DATA_DIR (or Railway's own RAILWAY_VOLUME_MOUNT_PATH) is set;
 # otherwise they stay at these relative paths exactly as before.
-# The Nifty 500 snapshot and uploaded images can also use the volume.
+# The Nifty 500 snapshot can also use the volume.
 # Scan results, logs and tokens stay on local disk.
 
 # ── Alert deduplication ✅ ─────────────────────────────────────────────────────
@@ -162,20 +162,11 @@ WATCHLIST_FILE = _persist("watchlist.json")
 ALERT_LOG_FILE = _persist("alert_log.json")
 SIGNAL_LOG_DIR = "logs"
 
-# ── Consumer app: admin-curated signals, learn content, insights ─────────────
+# ── Consumer app: admin-curated signals and weekly reports ─────────────
 APP_SIGNALS_FILE       = _persist("app_signals.json")
-APP_LEARN_FILE         = _persist("app_learn.json")
-APP_INSIGHTS_FILE      = _persist("app_insights.json")
 APP_WEEKLY_REPORT_FILE = _persist("app_weekly_report.json")
 APP_EXITS_FILE         = _persist("app_exits.json")   # exit calls sent from the Signals tab
-# Keep uploads outside the React build. When a volume was explicitly
-# configured, a write failure must never silently redirect to local storage.
-_asset_root = _env_str("PERSISTENT_DATA_DIR") or _env_str("RAILWAY_VOLUME_MOUNT_PATH")
-APP_ASSET_EPHEMERAL = not _asset_root and bool(_env_str("RAILWAY_PROJECT_ID"))
-if not _asset_root:
-    _asset_root = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instance")
-APP_ASSET_DIR = os.path.abspath(os.path.join(_asset_root, "uploads"))
-# Optional: restrict POST/DELETE on /api/signals and /api/learn to a subset of
+# Optional: restrict website content changes to a subset of
 # SCANNER_USERS. Comma-separated usernames, e.g. "raghav,admin".
 # If unset, any authenticated session may write (matches today's single-tier auth).
 APP_ADMIN_USERS_ENV = "SCANNER_ADMIN_USERS"
@@ -225,12 +216,6 @@ ACTIVE_CHECK_MINUTE = 30
 # Checks are aligned to fixed clock boundaries, not scheduled relative to the
 # previous check. After market close they run hourly from 16:00 IST onward.
 PASSIVE_CHECK_INTERVAL = 3600
-
-# ── Insights: volatility / momentum / volume-surge ✅ ─────────────────────────
-# Per-symbol stats captured as a free byproduct of run_scan() (see
-# scanner/engine.py). Persisted here so a restart doesn't blank the
-# Insights charts until the next scan.
-APP_UNIVERSE_STATS_FILE = "universe_stats.json"
 
 # ── Shared Backtest state ✅ ───────────────────────────────────────────────────
 # One backtest state for the whole website (selected date, filter, running
@@ -307,7 +292,7 @@ SCAN_RESUME_MAX_AGE_SECONDS = 600
 
 
 # ── Mobile-app user authentication (Firebase ID tokens) ──────────────────────
-# Protect recommendations and registration by default. Keep Learn, reports
+# Protect recommendations and registration by default. Keep reports
 # and onboarding accessible unless the broader existing switch is enabled.
 APP_VERIFY_RECOMMENDATIONS = _env_str("APP_VERIFY_RECOMMENDATIONS", "true").lower() in {"1", "true", "yes", "on"}
 APP_REQUIRE_VERIFIED_EMAIL = os.getenv("APP_REQUIRE_VERIFIED_EMAIL", "false").strip().lower() in {"1", "true", "yes", "on"}
@@ -387,7 +372,7 @@ SWEEP_HEALTHY_MAX_AGE_SECONDS = _env_float("SWEEP_HEALTHY_MAX_AGE_SECONDS", 180.
 SWEEP_QUOTE_CARRY_SECONDS    = _env_float("SWEEP_QUOTE_CARRY_SECONDS", 180.0)
 # Wait this long after Fyers answers "rate limit" before sweeping again.
 SWEEP_RATE_LIMIT_BACKOFF_SECONDS = _env_float("SWEEP_RATE_LIMIT_BACKOFF_SECONDS", 120.0)
-# Saved scan result / insights file are rewritten at most this often (or when membership changes).
+# Saved scan results are rewritten at most this often (or when membership changes).
 SWEEP_SAVE_INTERVAL_SECONDS  = _env_float("SWEEP_SAVE_INTERVAL_SECONDS", 300.0)
 # While the sweep is healthy, breadth and signal prices come from it (0 extra Fyers calls).
 SWEEP_REUSE_FOR_BREADTH      = _env_bool("SWEEP_REUSE_FOR_BREADTH", True)

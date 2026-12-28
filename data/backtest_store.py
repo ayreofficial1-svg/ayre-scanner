@@ -9,8 +9,7 @@ page refresh or server restart does not lose them.
 
 This module only reads and writes one JSON file. It never touches Fyers and
 never raises on read — a missing or corrupt file just means "no backtest
-yet". Same plain load/save-JSON pattern as data/universe_stats.py and
-data/market_close.py (atomic temp-file-then-rename write).
+yet". Writes use an atomic rename of a temporary file.
 
 File shape
 ──────────

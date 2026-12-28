@@ -159,7 +159,7 @@ def _normalize_report(entry: dict) -> dict:
         else []
     )
     return {
-        **entry,
+        **{key: value for key, value in entry.items() if key != "image_url"},
         "week_start"   : str(entry.get("week_start") or "").strip(),
         "week_end"     : str(entry.get("week_end") or "").strip(),
         "stocks"       : stocks,
@@ -169,10 +169,7 @@ def _normalize_report(entry: dict) -> dict:
 
 
 def _sort_key(entry: dict) -> tuple[str, int, str]:
-    # Newest week first, matching /api/learn and /api/insights' "newest
-    # first" convention. `display_order` (from _content_fields, same as
-    # every other admin-curated list) breaks ties within an equal
-    # week_start; falls back to updated_at as the final tiebreaker.
+    # Newest week first, with display order and last update breaking ties.
     return (
         str(entry.get("week_start") or ""),
         int(entry.get("display_order") or 0),
@@ -191,6 +188,31 @@ def load_reports(enabled_only: bool = False) -> list[dict]:
         APP_WEEKLY_REPORT_FILE, _normalize_report, _sort_key, reverse=True,
         visible=(lambda row: row["enabled"]) if enabled_only else None,
     )
+
+
+@_store.transaction
+def mobile_reports(if_none_match):
+    """Only the enabled flag controls visibility. No clock-based releases.
+
+    Remember just the ETag of the last successfully serialized app response.
+    File replacement invalidates it even if a report was hidden or deleted.
+    """
+    version = _store.file_version(APP_WEEKLY_REPORT_FILE)
+    if (version is not None and version == _mobile_version and _mobile_etag
+            and if_none_match.contains_weak(_mobile_etag)):
+        return None, _mobile_etag
+    return load_reports(enabled_only=True), version
+
+
+_mobile_version = None
+_mobile_etag = None
+
+
+@_store.transaction
+def remember_mobile_etag(version, etag):
+    global _mobile_version, _mobile_etag
+    if version is not None and version == _store.file_version(APP_WEEKLY_REPORT_FILE):
+        _mobile_version, _mobile_etag = version, etag
 
 
 def get_report(report_id: str, enabled_only: bool = False) -> dict | None:
@@ -270,10 +292,8 @@ def update_report(
 def delete_report(report_id: str) -> bool:
     """
     Soft-delete: sets enabled=False rather than removing the entry, so past
-    weekly performance records stay in history (same convention
-    app_signals.py::delete_signal uses, applied via the same update path
-    app_learn.py::delete_article uses) — GET /api/weekly-report (without
-    ?all=1) simply stops returning it. Returns True if a matching report
+    weekly performance records stay in history. GET /api/weekly-report
+    without ?all=1 simply stops returning it. Returns True if a matching report
     was found (whether or not it was already hidden); False if no such
     report exists at all.
     """

@@ -9,11 +9,8 @@ import { fetchExitRange, fetchRangeSuggestion, priceText, rangeError, rangeLabel
 // ─────────────────────────────────────────────────────────────────────────────
 // SignalsPanel — shown on the Notifications tab as "Draft & publish signals"
 //
-// Pick a stock, set the Entry range / Exit price / Stop Loss, and it stays live
-// in the app until manually disabled or removed. Everything else the old form
-// exposed (rationale, category, image, scheduling window, featured/pinned
-// ordering) is still accepted by the API for backward compatibility but is no
-// longer surfaced here — this panel only edits the fields it's actually for.
+// Pick a stock and set the entry range, exit price and stop loss. The server
+// checks visibility, including any legacy scheduling window, on each read.
 //
 // Entry range: when a stock is picked (or a draft is created from an Entry hit)
 // the server suggests a range from the latest fetched price and the stock's own
@@ -27,10 +24,9 @@ import { fetchExitRange, fetchRangeSuggestion, priceText, rangeError, rangeLabel
 // ends stay editable; typing a new exit price calculates a fresh range.
 //
 // Publication gate: a saved signal is a DRAFT (admin only). Only the
-// "Publish to app" button makes it visible to app users. Saving, editing and
-// publishing never send a notification. Phone notifications are separate,
-// manual buttons ("Send notification" / "Send update notification"), each
-// confirmed and logged by the server.
+// "Publish to app" button makes it visible. Publishing defaults to notifying
+// subscribed phones. Saving and editing stay silent. Alerts still require
+// confirmation and pass through the server's delivery guard.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function emptyForm() {
@@ -84,7 +80,7 @@ export default function SignalsPanel({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [publishTarget, setPublishTarget] = useState<SignalPick | null>(null)
-  const [alsoNotify, setAlsoNotify] = useState(false)
+  const [alsoNotify, setAlsoNotify] = useState(true)
   const [entryStates, setEntryStates] = useState<Record<string, SignalEntryState>>({})
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [suggestion, setSuggestion] = useState<RangeSuggestion | null>(null)
@@ -359,7 +355,7 @@ export default function SignalsPanel({
 
   const openPublish = (signal: SignalPick) => {
     if (busyId) return
-    setAlsoNotify(false)          // always off by default
+    setAlsoNotify(true)
     setPublishTarget(signal)
     refreshPush()
   }
@@ -379,15 +375,18 @@ export default function SignalsPanel({
       })
       const data = await res.json().catch(() => ({})) as {
         error?: string
+        changed?: boolean
         notification?: { ok: boolean; audience?: number; error?: string }
       }
       if (!res.ok) throw new Error(data.error || 'Failed to change publication')
       const n = data.notification
       setNotice(
-        !alsoNotify
-          ? `${signal.symbol} is now published. App users see it the next time they open Signals. No notification was sent.`
+        data.changed === false
+          ? `${signal.symbol} was already published. No duplicate notification was queued.`
+          : !alsoNotify
+          ? `${signal.symbol} is published without a notification.`
           : n?.ok
-            ? `${signal.symbol} is published and a notification was sent to ${n.audience} phone(s).`
+            ? `${signal.symbol} is published. Notification queued for ${n.audience} phone(s).`
             : `${signal.symbol} is published, but the notification was NOT sent: ${n?.error ?? 'unknown reason'}`,
       )
       await load()
@@ -421,7 +420,7 @@ export default function SignalsPanel({
         { kind, ...(again ? { send_again: true } : {}) },
       )
       if (!ok) throw new Error(data.error || 'Failed to send notification')
-      setNotice(`Notification for ${signal.symbol} sent to ${data.audience} phone(s).`)
+      setNotice(`Notification for ${signal.symbol} queued for ${data.audience} phone(s).`)
       await load()
       refreshPush()
       onPushActivity?.()
@@ -727,7 +726,7 @@ export default function SignalsPanel({
           <div className="modal-card" onClick={e => e.stopPropagation()}>
             <div className="section-title">Publish {publishTarget.symbol}?</div>
             <p className="modal-text">
-              Users of the app will see this signal the next time they open Signals.
+              The recommendation appears in the app during its visibility window. Notify subscribers now to refresh open phones.
             </p>
             <label className="check-row">
               <input
