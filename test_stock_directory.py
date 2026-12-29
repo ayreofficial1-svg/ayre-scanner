@@ -40,8 +40,23 @@ class DirectoryTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(SymbolError):
                 self.directory.resolve(value)
         original = {"symbol": "INFOSYS", "price": 25}
-        self.assertEqual(self.directory.for_display(original), {"symbol": "INFY", "price": 25})
-        self.assertEqual(original["symbol"], "INFOSYS")
+        self.assertEqual(self.directory.for_display(original),
+                         {"symbol": "INFY", "name": "Infosys Limited", "price": 25})
+        self.assertEqual(original, {"symbol": "INFOSYS", "price": 25})
+
+    def test_every_card_gets_a_name_and_preserves_custom_labels(self):
+        for stock in self.directory.stocks:
+            symbol = stock["symbol"]
+            with self.subTest(symbol=symbol):
+                display = self.directory.for_display({"symbol": symbol, "name": ""})
+                self.assertTrue(display["name"].strip())
+                self.assertNotEqual(display["name"].strip().upper(), symbol)
+        self.assertEqual(self.directory.for_display({"symbol": "ADANIPORTS"})["name"], "Adani Ports")
+        self.assertEqual(self.directory.for_display({"symbol": "INFY", "name": "infy"})["name"],
+                         "Infosys Limited")
+        self.assertEqual(self.directory.for_display({"symbol": "INFY", "name": "Custom"})["name"],
+                         "Custom")
+        self.assertEqual(self.directory.for_display({"symbol": "TATAMOTORS"}), {"symbol": "TATAMOTORS"})
 
     def test_old_isin_requires_confirmation_from_matching_master(self):
         old = "INE323A01026"
@@ -132,6 +147,7 @@ class RouteTests(unittest.TestCase):
         rows = self.client.get("/api/signals").json["signals"]
         self.assertCountEqual([s["symbol"] for s in rows], ["INFY", "OLDUNKNOWN"])
         self.assertNotIn("published", rows[0])
+        self.assertEqual(next(s["name"] for s in rows if s["symbol"] == "INFY"), "Infosys Limited")
         self.assertIn("INFOSYS", [s["symbol"] for s in main.load_signals()])
         response = self.client.post("/api/signals/b/unpublish", json={"confirm": True})
         self.assertEqual(response.status_code, 200)
@@ -164,6 +180,8 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(len(response.json["reports"]), 1)
         rows = response.json["reports"][0]["stocks"]
         self.assertEqual([s["symbol"] for s in rows], ["INFY", "TATAMOTORS"])
+        self.assertEqual(rows[0]["name"], "Infosys Limited")
+        self.assertEqual(rows[1]["name"], "")
         etag = response.headers["ETag"]
         self.assertEqual(mobile(etag).status_code, 304)
         with patch.object(main, "_stock_directory", return_value=StockDirectory({"OTHER": None}, {})):

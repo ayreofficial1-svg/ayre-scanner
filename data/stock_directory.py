@@ -3,7 +3,9 @@
 stock_companies.csv is the offline fallback, from the December 2026 NSE
 ind_nifty500list.csv joined by symbol and ISIN to EQUITY_L.csv, plus the
 24 other listed equities covered by the app's logo set. The optional
-alternate name is the index spelling. Former symbols are reviewed entries
+alternate name is the index spelling. Optional short names keep long or
+similar issuers identifiable on small screens. They are display labels
+only and never participate in symbol resolution. Former symbols are entries
 from symbolchange.csv. Repeated aliases deliberately require a choice.
 On refresh keep those conflicts, and check for reused symbols and demergers.
 """
@@ -61,6 +63,7 @@ class StockDirectory:
                    (not equities and r["nifty500"] == "0"))}
         self.symbols = members.keys() | extras.keys() | equities.keys()
         self.stocks = []
+        self._labels = {s: name for s, (name, _) in equities.items() if s not in members}
         self._names = defaultdict(set)
         # Retain conflicts even after one of the companies leaves the index.
         history = defaultdict(set)
@@ -79,6 +82,7 @@ class StockDirectory:
                 if broker_isin != isin or _name_key(broker_name) != _name_key(row["name"]):
                     row = {}
             name = row.get("name") or (broker_name if broker_isin == isin else "")
+            self._labels[symbol] = row.get("short_name") or name
             alternate = row.get("alternate_name")
             former = row.get("former_symbol")
             aliases = [a for a in (alternate, former) if a]
@@ -112,9 +116,18 @@ class StockDirectory:
     def for_display(self, row: dict) -> dict:
         """Leave unresolved historical records intact. Never mutate stored objects."""
         try:
-            return {**row, "symbol": self.resolve(row.get("symbol"))}
+            symbol = self.resolve(row.get("symbol"))
         except SymbolError:
             return dict(row)
+
+        # Both public feeds already accept "name". Fill missing or ticker-only
+        # labels here, keeping the admin record and any custom title intact.
+        result = {**row, "symbol": symbol}
+        label = self._labels.get(symbol)
+        supplied = str(row.get("name") or "").strip().upper()
+        if label and supplied in ("", symbol, str(row.get("symbol")).strip().upper()):
+            result["name"] = label
+        return result
 
 
 def _stamp(path: Path) -> int | None:
