@@ -170,6 +170,8 @@ export interface ExitCall {
 export interface StockDirectoryEntry {
   symbol: string
   name: string
+  aliases?: string[]
+  nifty500?: boolean
 }
 
 // Exactly two spellings, matching data/app_weekly_report.py's VALID_OUTCOMES

@@ -320,7 +320,7 @@ def _save_universe_cache(rows: dict[str, str | None], source: str) -> str | None
         return None
 
 
-def _load_universe_cache() -> tuple[dict[str, str | None], str | None]:
+def load_cached_nifty500() -> tuple[dict[str, str | None], str | None]:
     try:
         with open(NIFTY500_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -338,7 +338,7 @@ def _load_universe_cache() -> tuple[dict[str, str | None], str | None]:
 
 def cached_nifty500_with_meta() -> tuple[list[str], dict]:
     """Disk-only startup snapshot. The normal refresh still installs Fyers hints."""
-    rows, saved_at = _load_universe_cache()
+    rows, saved_at = load_cached_nifty500()
     meta = {
         "index": "NIFTY 500",
         "source": "last_good_cache" if rows else "awaiting_nse",
@@ -382,7 +382,7 @@ def _fetch_n500_rows(session: requests.Session) -> tuple[dict[str, str | None], 
             return rows, name, tried, None
 
     # Nobody was complete. Add the last good copy to the pool and merge.
-    cached, cache_saved_at = _load_universe_cache()
+    cached, cache_saved_at = load_cached_nifty500()
     if cached:
         tried.append({"source": "last_good_cache", "count": len(cached)})
         if not got:

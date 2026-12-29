@@ -64,6 +64,7 @@ from config.settings import (
     ACTIVE_CHECK_HOURS, ACTIVE_CHECK_MINUTE, PASSIVE_CHECK_INTERVAL,
     FYERS_APP_ID_FULL,
 )
+from data.stock_directory import StockDirectory, SymbolError, stock_directory
 from data.symbols import (
     cached_nifty500_with_meta, fetch_nifty500_with_meta,
     plain_constituents_for_market, SENSEX30,
@@ -1910,14 +1911,15 @@ def api_entries_create_draft(hit_id: str):
     # Entry range from the latest fetched price (and the stock's own ATR14). It is only a
     # starting point: the admin edits it on the Notifications tab before publishing. If no
     # price is available, fall back to the old behaviour (the scanner's SMA44 level).
-    suggestion = _suggest_ranges_for(hit["symbol"])
+    symbol = _stock_directory().resolve(hit.get("symbol"))
+    suggestion = _suggest_ranges_for(symbol)
     if suggestion is not None:
         fields["entry_low"] = suggestion["entry"]["low"]
         fields["entry_high"] = suggestion["entry"]["high"]
         fields["entry_price"] = round((fields["entry_low"] + fields["entry_high"]) / 2.0, 2)
     elif isinstance(level, (int, float)) and level > 0:
         fields["entry_price"] = round(float(level), 2)
-    entry = add_signal(symbol=hit["symbol"], rationale="", added_by=session.get("username"), **fields)
+    entry = add_signal(symbol=symbol, rationale="", added_by=session.get("username"), **fields)
     entry_hits.set_status(hit_id, "draft_created", session.get("username"), draft_signal_id=entry["id"],
                           previous_draft_signal_id=linked)
     print(f"   📝  Draft signal created from scanner hit {hit['symbol']} by {session.get('username')} — Draft, nothing sent")
@@ -2140,9 +2142,7 @@ def api_ranges_suggest():
     """
     if not _is_admin():
         return jsonify({"error": "Admin access required"}), 403
-    symbol = " ".join(str(request.args.get("symbol", "")).split()).upper()
-    if not symbol:
-        return jsonify({"error": "symbol is required"}), 400
+    symbol = _stock_directory().resolve(request.args.get("symbol"))
     suggestion = _suggest_ranges_for(symbol)
     if suggestion is None:
         return jsonify({"error": f"No price is available for {symbol} right now. Enter the range by hand.",
@@ -2160,9 +2160,7 @@ def api_ranges_exit():
     """
     if not _is_admin():
         return jsonify({"error": "Admin access required"}), 403
-    symbol = " ".join(str(request.args.get("symbol", "")).split()).upper()
-    if not symbol:
-        return jsonify({"error": "symbol is required"}), 400
+    symbol = _stock_directory().resolve(request.args.get("symbol"))
     try:
         price = float(request.args.get("price", ""))
     except (TypeError, ValueError):
@@ -2183,85 +2181,24 @@ def api_ranges_exit():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Website: stock directory for the admin panel's search-as-you-type pickers
-# (Signals tab, Weekly Report tab). Not used by the Flutter app.
+# Stock search and validation for the admin panel and legacy app content.
 # ─────────────────────────────────────────────────────────────────────────────
 
-_stock_directory_lock  = threading.Lock()
-_stock_directory_cache: dict = {"data": None, "expires_at": 0.0}
-_STOCK_DIRECTORY_TTL   = 3600  # seconds — this is a name/symbol list for a
-                                # search box, not a price feed, so an hour is
-                                # plenty fresh and avoids hammering NSE.
+def _stock_directory() -> StockDirectory:
+    return stock_directory(tuple(_symbols) if _symbols_complete() else ())
 
 
-def _build_stock_directory() -> list[dict]:
-    """
-    One deduplicated {symbol, name} list the admin panel's autocomplete
-    searches client-side. Built entirely from data this codebase already
-    fetches for other features (data/symbols.py's index baskets plus the
-    live-enriched Nifty/Sensex/Bank Nifty constituents), so there is no new
-    external data source — just a merged, de-duplicated view of it.
-    """
-    by_symbol: dict[str, str] = {}
-
-    # Company names where already known (constituents cache/live feed).
-    for market_cfg in MARKETS:
-        try:
-            payload = _get_constituents(market_cfg)
-        except Exception:
-            continue
-        for row in payload.get("stocks", []) or []:
-            sym = str(row.get("symbol") or "").strip().upper()
-            if not sym:
-                continue
-            name = str(row.get("company_name") or "").strip()
-            if name and (sym not in by_symbol or len(name) > len(by_symbol[sym])):
-                by_symbol[sym] = name
-
-    # Broader symbol coverage (name-less is fine — the search matches symbols
-    # too) from the same hardcoded/CSV baskets the scanner itself uses.
-    from data.symbols import (
-        _NIFTY50_FALLBACK, _NIFTY_BANK_FALLBACK, _NIFTY_NEXT50_FALLBACK,
-    )
-    for sym in (*_NIFTY50_FALLBACK, *_NIFTY_BANK_FALLBACK, *_NIFTY_NEXT50_FALLBACK, *SENSEX30):
-        sym = sym.strip().upper()
-        by_symbol.setdefault(sym, "")
-
-    try:
-        for sym in plain_constituents_for_market("nifty"):
-            sym = sym.strip().upper()
-            by_symbol.setdefault(sym, "")
-    except Exception:
-        pass
-
-    return sorted(
-        ({"symbol": s, "name": n} for s, n in by_symbol.items()),
-        key=lambda r: r["symbol"],
-    )
+@app.errorhandler(SymbolError)
+def _invalid_stock(error):
+    return jsonify({"error": str(error)}), 400
 
 
 @app.route("/api/stocks", methods=["GET"])
 def api_stocks_directory():
-    """
-    Website-only. {symbol, name} list for the admin panel's stock-picker
-    search box (Signals tab, Weekly Report tab). Cached in-process for
-    _STOCK_DIRECTORY_TTL since it backs a search box, not a live price feed.
-    """
+    """Website-only. Search the complete index by ticker, company or former symbol."""
     if not _is_authenticated():
         return jsonify({"error": "Login required"}), 403
-
-    now = time.time()
-    with _stock_directory_lock:
-        cached = _stock_directory_cache["data"]
-        if cached is not None and _stock_directory_cache["expires_at"] > now:
-            return jsonify({"stocks": cached})
-
-    stocks = _build_stock_directory()
-    with _stock_directory_lock:
-        _stock_directory_cache["data"] = stocks
-        _stock_directory_cache["expires_at"] = now + _STOCK_DIRECTORY_TTL
-
-    return jsonify({"stocks": stocks})
+    return jsonify({"stocks": _stock_directory().stocks})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2357,6 +2294,7 @@ def api_signals_list():
         if symbols and _fyers is not None and _fyers_market_data_allowed():
             quotes = fetch_constituents_quotes_bulk(_fyers, symbols)
 
+    directory = _stock_directory()
     enriched = []
     for s in signals:
         if include_hidden:
@@ -2368,7 +2306,7 @@ def api_signals_list():
             }
             item["push_state"] = _signal_push_state(s)
         else:
-            item = to_app_signal(s, APP_ENTRY_REACHED_ENABLED)
+            item = directory.for_display(to_app_signal(s, APP_ENTRY_REACHED_ENABLED))
         enriched.append(item)
 
     return jsonify({
@@ -2399,10 +2337,8 @@ def api_signals_add():
 
     payload = request.get_json(silent=True) or {}
     signal_id = payload.get("id")
-    symbol    = str(payload.get("symbol", "")).strip()
+    symbol = _stock_directory().resolve(payload.get("symbol"))
     rationale = str(payload.get("rationale", "")).strip()
-    if not symbol:
-        return jsonify({"error": "symbol is required"}), 400
 
     price_fields, price_err = _signal_price_fields(payload)
     if price_err:
@@ -2475,7 +2411,10 @@ def _set_signal_publication(signal_id: str, publish: bool):
     if bool(current.get("published")) == publish:
         return jsonify({"signal": current, "changed": False})
 
-    entry = set_published(signal_id, publish, session.get("username"), expected=current)
+    canonical = _stock_directory().resolve(current.get("symbol")) if publish else None
+    entry = set_published(
+        signal_id, publish, session.get("username"), expected=current, canonical_symbol=canonical,
+    )
     if entry is None:
         return jsonify({"error": "Signal not found"}), 404
 
@@ -2619,9 +2558,7 @@ def api_exits_add():
         return jsonify({"error": "Admin access required"}), 403
 
     payload = request.get_json(silent=True) or {}
-    symbol = " ".join(str(payload.get("symbol", "")).split()).upper()
-    if not symbol:
-        return jsonify({"error": "stock is required"}), 400
+    symbol = _stock_directory().resolve(payload.get("symbol"))
 
     # Exit range (optional, both ends or neither). When given it replaces the single
     # exit price: exit_price becomes the middle of the range.
@@ -2901,16 +2838,27 @@ def api_weekly_report_list():
     }
     """
     include_hidden = request.args.get("all") == "1" and _is_admin()
-    if not getattr(g, "app_user", None):
-        return jsonify({"reports": load_reports(enabled_only=not include_hidden)})
-    reports, version_or_tag = mobile_reports(request.if_none_match)
-    if reports is None:
-        response = app.response_class(status=304)
-        response.set_etag(version_or_tag)
-        return response
-    response = jsonify({"reports": reports})
-    response.add_etag()
-    remember_mobile_etag(version_or_tag, response.get_etag()[0])
+    if include_hidden:
+        return jsonify({"reports": load_reports(enabled_only=False)})
+
+    directory = _stock_directory()
+    mobile = getattr(g, "app_user", None)
+    if mobile:
+        reports, version_or_tag = mobile_reports(request.if_none_match, directory)
+        if reports is None:
+            response = app.response_class(status=304)
+            response.set_etag(version_or_tag)
+            return response
+    else:
+        reports = load_reports(enabled_only=True)
+
+    response = jsonify({"reports": [
+        {**report, "stocks": [directory.for_display(row) for row in report["stocks"]]}
+        for report in reports
+    ]})
+    if mobile:
+        response.add_etag()
+        remember_mobile_etag(version_or_tag, response.get_etag()[0], directory)
     return response
 
 
@@ -2982,14 +2930,16 @@ def api_weekly_report_add():
         except (TypeError, ValueError):
             return None, f"invalid {key} for {symbol}"
 
+    directory = _stock_directory()
     stocks = []
-    for row in raw_stocks:
+    for number, row in enumerate(raw_stocks, start=1):
         if not isinstance(row, dict):
-            return jsonify({"error": "each stock row must be an object"}), 400
-        symbol  = str(row.get("symbol") or "").strip().upper()
+            return jsonify({"error": f"Row {number} must be an object."}), 400
+        try:
+            symbol = directory.resolve(row.get("symbol"))
+        except SymbolError as error:
+            return jsonify({"error": f"Row {number}: {error}"}), 400
         outcome = str(row.get("outcome") or "").strip().lower()
-        if not symbol:
-            return jsonify({"error": "each stock row needs a symbol"}), 400
         if outcome not in ("target", "stop_loss"):
             return jsonify({
                 "error": f"invalid outcome for {symbol}: must be 'target' or 'stop_loss'"

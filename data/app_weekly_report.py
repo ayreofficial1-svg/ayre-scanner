@@ -191,14 +191,14 @@ def load_reports(enabled_only: bool = False) -> list[dict]:
 
 
 @_store.transaction
-def mobile_reports(if_none_match):
+def mobile_reports(if_none_match, directory):
     """Only the enabled flag controls visibility. No clock-based releases.
 
     Remember just the ETag of the last successfully serialized app response.
-    File replacement invalidates it even if a report was hidden or deleted.
+    Both the file and the stock directory can change the app response.
     """
     version = _store.file_version(APP_WEEKLY_REPORT_FILE)
-    if (version is not None and version == _mobile_version and _mobile_etag
+    if (version is not None and (version, directory) == _mobile_version and _mobile_etag
             and if_none_match.contains_weak(_mobile_etag)):
         return None, _mobile_etag
     return load_reports(enabled_only=True), version
@@ -209,10 +209,10 @@ _mobile_etag = None
 
 
 @_store.transaction
-def remember_mobile_etag(version, etag):
+def remember_mobile_etag(version, etag, directory):
     global _mobile_version, _mobile_etag
     if version is not None and version == _store.file_version(APP_WEEKLY_REPORT_FILE):
-        _mobile_version, _mobile_etag = version, etag
+        _mobile_version, _mobile_etag = (version, directory), etag
 
 
 def get_report(report_id: str, enabled_only: bool = False) -> dict | None:

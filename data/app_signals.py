@@ -300,6 +300,7 @@ def delete_signal(signal_id: str, *, expected: dict | None = None) -> bool:
 @_store.transaction
 def set_published(
     signal_id: str, published: bool, by: str | None = None, *, expected: dict | None = None,
+    canonical_symbol: str | None = None,
 ) -> dict | None:
     """
     Publish (Draft -> visible in the app) or unpublish (back to Draft) a
@@ -317,6 +318,9 @@ def set_published(
         updated = dict(signal)
         updated["published"] = bool(published)
         if published:
+            # Canonicalize a legacy draft in the same guarded write as publication.
+            if canonical_symbol is not None:
+                updated["symbol"] = canonical_symbol
             if not _is_published(signal):
                 updated.pop("revised_at", None)
             updated["published_at"] = _now_iso()
